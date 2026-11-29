@@ -80,6 +80,18 @@ type MfaChallenge = {
   expiresAt: number;
 };
 
+type ClientAuthenticationMethod = "client_secret_basic" | "client_secret_post" | "none";
+
+type ClientAuthenticationResult =
+  | { ok: true; client: MockClient }
+  | {
+    ok: false;
+    clientId?: string;
+    clientAuthMethod: ClientAuthenticationMethod;
+    clientSecretProvided: boolean;
+    reason: "missing_client_id" | "unknown_client" | "client_disabled" | "client_secret_missing" | "client_secret_invalid";
+  };
+
 type PasskeyChallenge = {
   tenantId: string;
   userSub: string;
@@ -564,10 +576,10 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       clientId: req.body.client_id
     });
 
-    let client: MockClient | undefined;
+    let clientAuthentication: ClientAuthenticationResult;
     try {
       context.clientSecretRotationStore?.synchronizeConfig(config);
-      client = authenticateClient(tenant, req, context.clientSecretRotationStore);
+      clientAuthentication = authenticateClient(tenant, req, context.clientSecretRotationStore);
     } catch (error) {
       context.logger.error("client secret verification storage failed", {
         tenantId: tenant.tenantId,
@@ -576,14 +588,19 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       sendTokenError(res, "temporarily_unavailable", "Client authentication is temporarily unavailable", 503);
       return;
     }
-    if (!client) {
+    if (!clientAuthentication.ok) {
       context.logger.warn("token request rejected due to client authentication failure", {
         tenantId: tenant.tenantId,
-        clientId: req.body.client_id
+        ...(clientAuthentication.clientId ? { clientId: clientAuthentication.clientId } : {}),
+        grantType: readString(req.body.grant_type),
+        clientAuthMethod: clientAuthentication.clientAuthMethod,
+        clientSecretProvided: clientAuthentication.clientSecretProvided,
+        reason: clientAuthentication.reason
       });
       sendTokenError(res, "invalid_client", "Client authentication failed", 401);
       return;
     }
+    const client = clientAuthentication.client;
 
     const grantType = readString(req.body.grant_type);
     if (grantType === "authorization_code") {
@@ -1669,17 +1686,34 @@ function authenticateClient(
   tenant: MockTenant,
   req: Request,
   rotationStore?: ClientSecretRotationStore
-): MockClient | undefined {
+): ClientAuthenticationResult {
   const basic = parseBasicAuth(req);
   const clientId = basic?.clientId ?? readString(req.body.client_id);
   const clientSecret = basic?.clientSecret ?? readString(req.body.client_secret);
+  const clientAuthMethod: ClientAuthenticationMethod = basic
+    ? "client_secret_basic"
+    : clientSecret !== undefined
+      ? "client_secret_post"
+      : "none";
+  const clientSecretProvided = clientSecret !== undefined;
+  const failure = (reason: Extract<ClientAuthenticationResult, { ok: false }>["reason"]): ClientAuthenticationResult => ({
+    ok: false,
+    ...(clientId ? { clientId } : {}),
+    clientAuthMethod,
+    clientSecretProvided,
+    reason
+  });
+
   if (!clientId) {
-    return undefined;
+    return failure("missing_client_id");
   }
 
   const client = findClient(tenant, clientId);
-  if (!client || !client.enabled) {
-    return undefined;
+  if (!client) {
+    return failure("unknown_client");
+  }
+  if (!client.enabled) {
+    return failure("client_disabled");
   }
 
   const configuredSecrets = [
@@ -1698,10 +1732,10 @@ function authenticateClient(
     ? rotationStore.requiresClientSecret(tenant.tenantId, client.clientId)
     : Boolean(client.clientSecrets?.length);
   if ((configuredSecrets.length > 0 || namedSecretConfigured) && !matchesConfiguredSecret) {
-    return undefined;
+    return failure(clientSecretProvided ? "client_secret_invalid" : "client_secret_missing");
   }
 
-  return client;
+  return { ok: true, client };
 }
 
 /**

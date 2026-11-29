@@ -1,9 +1,10 @@
 import fs from "node:fs/promises";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { decodeJwt } from "jose";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { loadConfig, parseConfig, watchConfig, type AppConfig } from "../src/config.js";
 import type { Logger } from "../src/logger.js";
@@ -11,6 +12,7 @@ import { createSigningKeys, type SigningKeys } from "../src/oidc/keys.js";
 import { createTotpCode, MfaStore } from "../src/oidc/mfa.js";
 import { PasskeyStore } from "../src/oidc/passkeys.js";
 import { createPasswordHash, PasswordStore } from "../src/oidc/passwords.js";
+import { createCodeChallenge } from "../src/oidc/pkce.js";
 import { OidcState } from "../src/oidc/state.js";
 import { loadTlsOptions } from "../src/tls.js";
 
@@ -347,23 +349,10 @@ describe("Azure OIDC mock", () => {
   });
 
   it("serves the self-contained admin UI after internal tenant login", async () => {
-    const app = createApp({ config: adminConfig(), keys, logger: silentLogger });
+    const app = createApp({ config: adminConfig(), keys, logger: silentLogger, passwordStore: adminPasswordStore() });
     const agent = testAgent(app);
 
-    const login = await agent
-      .post("/internal/login")
-      .type("form")
-      .send({
-        response_type: "code",
-        client_id: "internal-admin",
-        redirect_uri: "http://127.0.0.1:3000/internal/admin/callback",
-        scope: "openid profile email",
-        state: "admin",
-        user_sub: "admin-1"
-      })
-      .expect(302);
-
-    await agent.get(new URL(login.header.location).pathname + new URL(login.header.location).search).expect(302);
+    await loginInternalAdmin(agent);
 
     const page = await agent.get("/internal/admin").expect(200);
     expect(page.text).not.toContain("https://unpkg.com");
@@ -381,31 +370,43 @@ describe("Azure OIDC mock", () => {
   });
 
   it("allows a shared internal admin user with the internal_admin claim", async () => {
-    const app = createApp({ config: sharedInternalAdminConfig({ claim: true }), keys, logger: silentLogger });
+    const app = createApp({
+      config: sharedInternalAdminConfig({ claim: true }),
+      keys,
+      logger: silentLogger,
+      passwordStore: adminPasswordStore()
+    });
     const agent = testAgent(app);
 
-    const login = await agent
-      .post("/internal/login")
-      .type("form")
-      .send({
-        response_type: "code",
-        client_id: "internal-admin",
-        redirect_uri: "http://127.0.0.1:3000/internal/admin/callback",
-        scope: "openid profile email",
-        state: "admin",
-        user_sub: "user-1"
-      })
-      .expect(302);
-
-    await agent.get(new URL(login.header.location).pathname + new URL(login.header.location).search).expect(302);
+    await loginInternalAdmin(agent, "alice@example.test", "admin-secret");
     const api = await agent.get("/internal/admin/api/config").expect(200);
     expect(api.body.user.sub).toBe("user-1");
   });
 
   it("allows a shared internal admin user with the internal-admin role", async () => {
-    const app = createApp({ config: sharedInternalAdminConfig({ role: true }), keys, logger: silentLogger });
+    const app = createApp({
+      config: sharedInternalAdminConfig({ role: true }),
+      keys,
+      logger: silentLogger,
+      passwordStore: adminPasswordStore()
+    });
     const agent = testAgent(app);
 
+    await loginInternalAdmin(agent, "alice@example.test", "admin-secret");
+    await agent.get("/internal/admin").expect(200);
+  });
+
+  it("rejects shared internal admin users without the admin role or claim", async () => {
+    const app = createApp({
+      config: sharedInternalAdminConfig(),
+      keys,
+      logger: silentLogger,
+      passwordStore: adminPasswordStore()
+    });
+    const agent = testAgent(app);
+
+    const start = await agent.get("/internal/admin").expect(302);
+    const authorizeUrl = new URL(start.header.location);
     const login = await agent
       .post("/internal/login")
       .type("form")
@@ -414,32 +415,15 @@ describe("Azure OIDC mock", () => {
         client_id: "internal-admin",
         redirect_uri: "http://127.0.0.1:3000/internal/admin/callback",
         scope: "openid profile email",
-        state: "admin",
-        user_sub: "user-1"
+        state: authorizeUrl.searchParams.get("state") ?? "",
+        code_challenge: authorizeUrl.searchParams.get("code_challenge") ?? "",
+        code_challenge_method: authorizeUrl.searchParams.get("code_challenge_method") ?? "",
+        username: "alice@example.test",
+        password: "admin-secret"
       })
       .expect(302);
 
-    await agent.get(new URL(login.header.location).pathname + new URL(login.header.location).search).expect(302);
-    await agent.get("/internal/admin").expect(200);
-  });
-
-  it("rejects shared internal admin users without the admin role or claim", async () => {
-    const app = createApp({ config: sharedInternalAdminConfig(), keys, logger: silentLogger });
-
-    const login = await testRequest(app)
-      .post("/internal/login")
-      .type("form")
-      .send({
-        response_type: "code",
-        client_id: "internal-admin",
-        redirect_uri: "http://127.0.0.1:3000/internal/admin/callback",
-        scope: "openid profile email",
-        state: "admin",
-        user_sub: "user-1"
-      })
-      .expect(302);
-
-    const callback = await request(app)
+    const callback = await agent
       .get(new URL(login.header.location).pathname + new URL(login.header.location).search)
       .expect(403);
     expect(callback.text).toContain("internal_admin");
@@ -456,6 +440,7 @@ describe("Azure OIDC mock", () => {
         config: () => currentConfig,
         keys,
         logger: silentLogger,
+        passwordStore: adminPasswordStore(),
         configPath,
         onConfigSaved: (saved) => {
           currentConfig = saved;
@@ -463,19 +448,7 @@ describe("Azure OIDC mock", () => {
       });
       const agent = testAgent(app);
 
-      const login = await agent
-        .post("/internal/login")
-        .type("form")
-        .send({
-          response_type: "code",
-          client_id: "internal-admin",
-          redirect_uri: "http://127.0.0.1:3000/internal/admin/callback",
-          scope: "openid profile email",
-          state: "admin",
-          user_sub: "admin-1"
-        })
-        .expect(302);
-      await agent.get(new URL(login.header.location).pathname + new URL(login.header.location).search).expect(302);
+      await loginInternalAdmin(agent);
       const csrfToken = await adminCsrfToken(agent);
 
       const nextConfig = {
@@ -505,6 +478,7 @@ describe("Azure OIDC mock", () => {
         config: () => currentConfig,
         keys,
         logger: silentLogger,
+        passwordStore: adminPasswordStore(),
         configPath,
         onConfigSaved: (saved) => {
           currentConfig = saved;
@@ -528,6 +502,7 @@ describe("Azure OIDC mock", () => {
     try {
       const passwdPath = path.join(dir, "passwd");
       const passwordStore = new PasswordStore(passwdPath);
+      passwordStore.setPassword("internal", "admin-1", "admin-secret");
       const app = createApp({
         config: adminConfig(),
         keys,
@@ -566,6 +541,7 @@ describe("Azure OIDC mock", () => {
       config: adminConfig(),
       keys,
       logger: silentLogger,
+      passwordStore: adminPasswordStore(),
       passkeyStore
     });
     const agent = testAgent(app);
@@ -597,6 +573,7 @@ describe("Azure OIDC mock", () => {
       config: adminConfig(),
       keys,
       logger: silentLogger,
+      passwordStore: adminPasswordStore(),
       mfaStore,
       passkeyStore
     });
@@ -614,7 +591,7 @@ describe("Azure OIDC mock", () => {
       const configPath = path.join(dir, "config.json");
       const currentConfig = adminConfig();
       await fs.writeFile(configPath, `${JSON.stringify(currentConfig, null, 2)}\n`, "utf8");
-      const app = createApp({ config: currentConfig, keys, logger: silentLogger, configPath });
+      const app = createApp({ config: currentConfig, keys, logger: silentLogger, passwordStore: adminPasswordStore(), configPath });
       const agent = testAgent(app);
 
       await loginInternalAdmin(agent);
@@ -636,6 +613,7 @@ describe("Azure OIDC mock", () => {
         config: () => currentConfig,
         keys,
         logger: silentLogger,
+        passwordStore: adminPasswordStore(),
         configPath,
         onConfigSaved: (saved) => {
           currentConfig = saved;
@@ -643,19 +621,7 @@ describe("Azure OIDC mock", () => {
       });
       const agent = testAgent(app);
 
-      const login = await agent
-        .post("/internal/login")
-        .type("form")
-        .send({
-          response_type: "code",
-          client_id: "internal-admin",
-          redirect_uri: "http://127.0.0.1:3000/internal/admin/callback",
-          scope: "openid profile email",
-          state: "admin",
-          user_sub: "admin-1"
-        })
-        .expect(302);
-      await agent.get(new URL(login.header.location).pathname + new URL(login.header.location).search).expect(302);
+      await loginInternalAdmin(agent);
       const csrfToken = await adminCsrfToken(agent);
 
       const nextConfig = {
@@ -1134,6 +1100,7 @@ describe("Azure OIDC mock", () => {
         grant_type: "authorization_code",
         client_id: "contoso-app",
         code,
+        code_verifier: CONTOSO_PKCE_VERIFIER,
         redirect_uri: "http://contoso.test/callback"
       })
       .expect(200);
@@ -1518,6 +1485,7 @@ describe("Azure OIDC mock", () => {
           grant_type: "authorization_code",
           client_id: "contoso-app",
           code,
+          code_verifier: CONTOSO_PKCE_VERIFIER,
           redirect_uri: "http://contoso.test/callback"
         })
         .expect(200);
@@ -2110,6 +2078,8 @@ function authorizeQuery() {
   };
 }
 
+const CONTOSO_PKCE_VERIFIER = "contoso-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+
 function contosoAuthorizeQuery() {
   return {
     response_type: "code",
@@ -2117,7 +2087,9 @@ function contosoAuthorizeQuery() {
     redirect_uri: "http://contoso.test/callback",
     scope: "openid profile",
     state: "state-1",
-    nonce: "nonce-1"
+    nonce: "nonce-1",
+    code_challenge: createCodeChallenge(CONTOSO_PKCE_VERIFIER),
+    code_challenge_method: "S256"
   };
 }
 
@@ -2149,7 +2121,30 @@ async function issueTokenSet(app: ReturnType<typeof createApp>): Promise<request
   return token;
 }
 
-async function loginInternalAdmin(agent: request.Agent): Promise<void> {
+const adminPasswordDirs: string[] = [];
+
+afterAll(() => {
+  for (const dir of adminPasswordDirs) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function adminPasswordStore(): PasswordStore {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "az-oidc-mock-admin-pw-"));
+  adminPasswordDirs.push(dir);
+  const store = new PasswordStore(path.join(dir, "passwd"));
+  store.setPassword("internal", "admin-1", "admin-secret");
+  store.setPassword("common", "user-1", "admin-secret");
+  return store;
+}
+
+async function loginInternalAdmin(
+  agent: request.Agent,
+  username = "admin@example.test",
+  password = "admin-secret"
+): Promise<void> {
+  const start = await agent.get("/internal/admin").expect(302);
+  const authorizeUrl = new URL(start.header.location);
   const login = await agent
     .post("/internal/login")
     .type("form")
@@ -2158,8 +2153,11 @@ async function loginInternalAdmin(agent: request.Agent): Promise<void> {
       client_id: "internal-admin",
       redirect_uri: "http://127.0.0.1:3000/internal/admin/callback",
       scope: "openid profile email",
-      state: "admin",
-      user_sub: "admin-1"
+      state: authorizeUrl.searchParams.get("state") ?? "",
+      code_challenge: authorizeUrl.searchParams.get("code_challenge") ?? "",
+      code_challenge_method: authorizeUrl.searchParams.get("code_challenge_method") ?? "",
+      username,
+      password
     })
     .expect(302);
   await agent.get(new URL(login.header.location).pathname + new URL(login.header.location).search).expect(302);
@@ -2248,7 +2246,7 @@ function adminConfig(): AppConfig {
           }
         ],
         devices: [],
-        secure: false,
+        secure: true,
         enableSessions: true,
         sessionLifetimeSeconds: 8 * 60 * 60,
         users: [
@@ -2295,7 +2293,7 @@ function sharedInternalAdminConfig(access: { role?: boolean; claim?: boolean } =
           }
         ],
         devices: [],
-        secure: false,
+        secure: true,
         enableSessions: true,
         sessionLifetimeSeconds: 8 * 60 * 60,
         sharedUsers: [{ tenantId: "common", userSub: "user-1" }],

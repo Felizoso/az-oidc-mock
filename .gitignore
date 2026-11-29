@@ -1,5 +1,15 @@
 node_modules
+dist/
 config.json
+passwd
+session-secret
+refresh-tokens.json
+passkeys.json
+mfa.json
+client-secret-rotations.json
+client-secret-rotation.key
+localhost-*.pem
+logs/
 .impeccable
 .DS_Store
 .agents

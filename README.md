@@ -272,7 +272,7 @@ curl -sS -X POST http://localhost:3000/internal/internal/passwords \
   -d '{"username":"admin@example.test","password":"change-me"}'
 ```
 
-The admin UI is a Vue 3 page loaded from the public Vue CDN and writes changes back to the active `config.json`. It currently edits tenants, clients, users, tenant session settings, and device JSON.
+The admin UI is a self-contained HTML page served directly by the mock server and writes changes back to the active `config.json`. It edits tenants, clients, named client secrets, users, passwords, 2FA/passkey enrollments, tenant session settings, and device JSON.
 
 ## Authorization Code Flow
 

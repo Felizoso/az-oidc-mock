@@ -253,176 +253,7 @@ export function renderAdminPage(user: MockUser): string {
   </style>
 </head>
 <body>
-  <div id="app" class="shell" v-cloak>
-    <aside>
-      <div class="brand">
-        <h1>OIDC Admin</h1>
-        <p>Signed in as ${escapeHtml(user.preferred_username)}</p>
-      </div>
-      <div class="theme-control" aria-label="Theme">
-        <span>Theme</span>
-        <div class="segmented">
-          <button type="button" :aria-pressed="themeMode === 'system'" @click="setTheme('system')">Auto</button>
-          <button type="button" :aria-pressed="themeMode === 'light'" @click="setTheme('light')">Light</button>
-          <button type="button" :aria-pressed="themeMode === 'dark'" @click="setTheme('dark')">Dark</button>
-        </div>
-      </div>
-      <div class="actions">
-        <button class="primary" type="button" @click="save" :disabled="saving || loading">Save</button>
-        <button type="button" @click="load" :disabled="saving || loading">Reload</button>
-      </div>
-      <div v-if="status.message" class="status" :class="status.type" role="status">{{ status.message }}</div>
-      <nav class="tenant-list" aria-label="Tenants">
-        <button v-for="tenant in editable.tenants" :key="tenant.tenantId" class="tenant-tab" type="button" :aria-current="tenant.tenantId === selectedTenantId" @click="selectTenant(tenant.tenantId)">
-          <span>{{ tenant.displayName || tenant.tenantId }}</span>
-          <small class="mono">{{ tenant.tenantId }}</small>
-        </button>
-      </nav>
-      <button type="button" @click="addTenant">Add Tenant</button>
-    </aside>
-
-    <main aria-live="polite">
-      <div class="toolbar">
-        <div>
-          <strong>{{ selectedTenant ? selectedTenant.displayName : 'No tenant selected' }}</strong>
-          <p class="meta">{{ editable.tenants.length }} tenants · {{ totalClients }} clients · {{ totalUsers }} users</p>
-        </div>
-        <div class="actions" v-if="selectedTenant">
-          <button type="button" @click="duplicateTenant">Duplicate</button>
-          <button class="danger" type="button" @click="removeTenant">Delete Tenant</button>
-        </div>
-      </div>
-
-      <div v-if="loading" class="empty">Loading configuration...</div>
-      <div v-else-if="!selectedTenant" class="empty">Create a tenant to begin.</div>
-      <template v-else>
-        <section class="panel" aria-labelledby="tenant-settings-title">
-          <div class="panel-header">
-            <h2 id="tenant-settings-title">Tenant Settings</h2>
-          </div>
-          <div class="panel-body">
-            <div class="grid">
-              <label>Tenant ID <input v-model.trim="selectedTenant.tenantId" @change="selectedTenantId = selectedTenant.tenantId"></label>
-              <label>Display Name <input v-model.trim="selectedTenant.displayName"></label>
-              <label>Session Lifetime Seconds <input v-model.number="selectedTenant.sessionLifetimeSeconds" type="number" min="1" step="1"></label>
-              <label>Devices JSON <textarea v-model="selectedTenant.devicesText" spellcheck="false"></textarea></label>
-            </div>
-            <div class="checks">
-              <label class="check"><input v-model="selectedTenant.secure" type="checkbox"> Secure login</label>
-              <label class="check"><input v-model="selectedTenant.enableSessions" type="checkbox"> Login sessions</label>
-              <label class="check"><input v-model="selectedTenant.twoFactorEnabled" type="checkbox"> 2FA enabled</label>
-              <label class="check"><input v-model="selectedTenant.twoFactorMandatory" type="checkbox" @change="selectedTenant.twoFactorEnabled = selectedTenant.twoFactorEnabled || selectedTenant.twoFactorMandatory"> 2FA mandatory</label>
-            </div>
-            <div v-if="shareUserOptions.length" class="share-box">
-              <strong>Shared Accounts</strong>
-              <label>Source User
-                <select v-model="selectedShareUserKey">
-                  <option value="">Select a user</option>
-                  <option v-for="option in shareUserOptions" :key="option.key" :value="option.key">{{ option.label }}</option>
-                </select>
-              </label>
-              <label v-if="selectedShareUserKey" class="check">
-                <input type="checkbox" :checked="isSelectedShareEnabled()" @change="setSelectedShare($event.target.checked)">
-                Share selected user with this tenant
-              </label>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel" aria-labelledby="clients-title">
-          <div class="panel-header">
-            <h2 id="clients-title">Clients</h2>
-            <button type="button" @click="addClient">Add Client</button>
-          </div>
-          <div class="panel-body split">
-            <div class="row-list">
-              <button v-for="(client, index) in selectedTenant.clients" :key="index" class="row-button" type="button" :aria-current="index === selectedClientIndex" @click="selectedClientIndex = index">
-                <strong>{{ client.clientId || 'New client' }}</strong>
-                <small>{{ client.redirectUris.length }} redirect URIs · {{ client.enabled ? 'enabled' : 'disabled' }}</small>
-              </button>
-            </div>
-            <div v-if="selectedClient" class="panel-body">
-              <div class="grid">
-                <label>Client ID <input v-model.trim="selectedClient.clientId"></label>
-                <div class="secret-row">
-                  <label>Legacy Client Secret <input v-model="selectedClient.clientSecret" autocomplete="new-password"></label>
-                  <button type="button" @click="generateClientSecret">Generate</button>
-                </div>
-              </div>
-              <div class="named-secrets">
-                <div class="actions"><strong>Named Client Secrets</strong><button type="button" @click="openNamedSecretDialog">Add Secret</button></div>
-                <p class="meta">Secret values are shown once when created. Save configuration to apply changes.</p>
-                <div v-if="configuredNamedSecrets(selectedClient).length" class="named-secrets">
-                  <div v-for="(credential, index) in configuredNamedSecrets(selectedClient)" :key="credential.name" class="secret-item">
-                    <div><strong>{{ credential.name }}</strong><small>{{ secretSummary(selectedClient, credential.name) }}</small></div>
-                    <button class="danger" type="button" @click="deleteNamedSecret(selectedClient.clientSecrets.indexOf(credential))">Delete</button>
-                  </div>
-                </div>
-                <div v-for="credential in apiManagedSecrets(selectedClient)" :key="credential.name" class="secret-item">
-                  <div><strong>{{ credential.name }}</strong><small>{{ secretSummary(selectedClient, credential.name) }}</small></div>
-                  <div class="actions"><span class="secret-source">Rotation API</span><button type="button" @click="emergencyRotateApiSecret(credential.name)">Emergency Rotate</button><button class="danger" type="button" @click="emergencyRevokeApiSecret(credential.name)">Revoke</button></div>
-                </div>
-                <p v-if="!configuredNamedSecrets(selectedClient).length && !apiManagedSecrets(selectedClient).length" class="meta">No named secrets configured.</p>
-              </div>
-              <label>Named Secret Lifetime (days) <input v-model="selectedClient.clientSecretLifetimeDaysText" type="number" min="1" max="3650" step="1" placeholder="No expiry"></label>
-              <p class="meta">Optional. New secrets start their lifetime when activated; existing secrets start when you first save this setting. Leave blank for no expiry.</p>
-              <label>Rotation API Allowed Names <textarea v-model="selectedClient.rotationAllowedNamesText" spellcheck="false" placeholder="dev&#10;prod"></textarea></label>
-              <p class="meta">One name per line. These names authorize the client to request rotation tokens. Leave empty to disable API rotation for this client.</p>
-              <div class="checks">
-                <label class="check"><input v-model="selectedClient.enabled" type="checkbox"> Enabled</label>
-              </div>
-              <label>Redirect URIs <textarea v-model="selectedClient.redirectUrisText" spellcheck="false"></textarea></label>
-              <label>Allowed Scopes <textarea v-model="selectedClient.allowedScopesText" spellcheck="false"></textarea></label>
-              <div class="actions"><button class="danger" type="button" @click="removeClient">Delete Client</button></div>
-            </div>
-            <div v-else class="empty">Select or add a client.</div>
-          </div>
-        </section>
-
-        <section class="panel" aria-labelledby="users-title">
-          <div class="panel-header">
-            <h2 id="users-title">Users</h2>
-            <button type="button" @click="addUser">Add User</button>
-          </div>
-          <div class="panel-body split">
-            <div class="row-list">
-              <button v-for="(user, index) in selectedTenant.users" :key="index" class="row-button" type="button" :aria-current="index === selectedUserIndex" @click="selectedUserIndex = index">
-                <strong>{{ user.name || 'New user' }}</strong>
-                <small>{{ user.preferred_username || user.email || user.sub }}</small>
-              </button>
-            </div>
-            <div v-if="selectedUser" class="panel-body">
-              <div class="grid">
-                <label>Subject <input v-model.trim="selectedUser.sub"></label>
-                <label>Name <input v-model.trim="selectedUser.name"></label>
-                <label>Email <input v-model.trim="selectedUser.email" type="email"></label>
-                <label>Preferred Username <input v-model.trim="selectedUser.preferred_username"></label>
-              </div>
-              <label>Roles <textarea v-model="selectedUser.rolesText" spellcheck="false"></textarea></label>
-              <label>Claims JSON <textarea v-model="selectedUser.claimsText" spellcheck="false"></textarea></label>
-              <div class="secret-row">
-                <label>New Password <input v-model="selectedUser.newPassword" autocomplete="new-password" type="password"></label>
-                <button type="button" @click="generateUserPassword">Generate</button>
-                <button type="button" @click="setUserPassword" :disabled="!selectedUser.newPassword">Set</button>
-              </div>
-              <div class="actions">
-                <button type="button" @click="resetUserMfa">Reset 2FA</button>
-              </div>
-              <div v-if="shareTargets.length" class="share-box">
-                <strong>Share This User With</strong>
-                <label v-for="tenant in shareTargets" :key="tenant.tenantId" class="check">
-                  <input type="checkbox" :checked="isUserSharedWith(tenant)" @change="setUserShare(tenant, $event.target.checked)">
-                  {{ tenant.displayName || tenant.tenantId }}
-                </label>
-              </div>
-              <div class="actions"><button class="danger" type="button" @click="removeUser">Delete User</button></div>
-            </div>
-            <div v-else class="empty">Select or add a user.</div>
-          </div>
-        </section>
-      </template>
-    </main>
-  </div>
+  <div id="app" class="shell"></div>
 
   <script>
     // Creates a new tenant object with the same defaults as the server schema.
@@ -491,7 +322,11 @@ export function renderAdminPage(user: MockUser): string {
     const clean = (config) => {
       const copy = clone(config);
       for (const tenant of copy.tenants) {
-        tenant.devices = JSON.parse(tenant.devicesText || '[]');
+        try {
+          tenant.devices = JSON.parse(tenant.devicesText || '[]');
+        } catch {
+          throw new Error(\`Invalid Devices JSON in tenant "\${tenant.tenantId}"\`);
+        }
         tenant.sharedUsers = tenant.sharedUsers || [];
         tenant.twoFactorEnabled = Boolean(tenant.twoFactorEnabled || tenant.twoFactorMandatory);
         tenant.twoFactorMandatory = Boolean(tenant.twoFactorMandatory);
@@ -516,10 +351,15 @@ export function renderAdminPage(user: MockUser): string {
         }
         for (const user of tenant.users) {
           user.roles = splitLines(user.rolesText);
-          user.claims = JSON.parse(user.claimsText || '{}');
+          try {
+            user.claims = JSON.parse(user.claimsText || '{}');
+          } catch {
+            throw new Error(\`Invalid Claims JSON for user "\${user.sub}" in tenant "\${tenant.tenantId}"\`);
+          }
           delete user.rolesText;
           delete user.claimsText;
           delete user.newPassword;
+          delete user.showPassword;
         }
       }
       return copy;
@@ -600,7 +440,7 @@ export function renderAdminPage(user: MockUser): string {
       appRoot.innerHTML = \`
         <aside>
           <div class="brand"><h1>OIDC Admin</h1><p>Signed in as ${escapeHtml(user.preferred_username)}</p></div>
-          <div class="theme-control" aria-label="Theme">
+          <div class="theme-control" role="group" aria-label="Theme">
             <span>Theme</span>
             <div class="segmented">
               <button type="button" data-action="theme" data-theme="system" aria-pressed="\${state.themeMode === 'system'}">Auto</button>
@@ -613,7 +453,7 @@ export function renderAdminPage(user: MockUser): string {
             <button type="button" data-action="load" \${state.saving || state.loading ? 'disabled' : ''}>Reload</button>
             <button type="button" data-action="logout">Sign out</button>
           </div>
-          \${state.status.message ? \`<div class="status \${escapeText(state.status.type)}" role="status">\${escapeText(state.status.message)}</div>\` : ''}
+          \${state.status.message ? \`<div class="status \${escapeText(state.status.type)}" role="\${state.status.type === 'error' ? 'alert' : 'status'}">\${escapeText(state.status.message)}</div>\` : ''}
           <nav class="tenant-list" aria-label="Tenants">\${state.editable.tenants.map((item, index) => \`
             <button class="tenant-tab" type="button" data-action="select-tenant" data-index="\${index}" aria-current="\${item.tenantId === state.selectedTenantId}">
               <span>\${escapeText(item.displayName || item.tenantId)}</span>
@@ -621,7 +461,7 @@ export function renderAdminPage(user: MockUser): string {
             </button>\`).join('')}</nav>
           <button type="button" data-action="add-tenant">Add Tenant</button>
         </aside>
-        <main aria-live="polite">
+        <main>
           <div class="toolbar">
             <div><strong>\${escapeText(tenant ? tenant.displayName : 'No tenant selected')}</strong><p class="meta">\${state.editable.tenants.length} tenants · \${totalClients} clients · \${totalUsers} users</p></div>
             \${tenant ? '<div class="actions"><button type="button" data-action="duplicate-tenant">Duplicate</button><button class="danger" type="button" data-action="remove-tenant">Delete Tenant</button></div>' : ''}
@@ -726,7 +566,7 @@ export function renderAdminPage(user: MockUser): string {
           <div class="secret-dialog-content">
             <h2 id="named-secret-title">\${emergency ? 'Emergency replacement secret' : 'Your new secret'}</h2>
             <p id="named-secret-description">\${emergency ? 'This secret is active now and previous versions were revoked immediately. Update the consuming workload with this value.' : 'Copy this value now. It will be hidden when you close this window.'}</p>
-            <label><span>Secret for \${escapeText(secretDialog.name)}</span><div class="secret-row"><input id="named-secret-value" class="secret-value" readonly value="\${escapeText(secretDialog.secret)}"><button type="button" data-action="copy-named-secret">Copy</button></div></label>
+            <div class="secret-row"><label for="named-secret-value"><span>Secret for \${escapeText(secretDialog.name)}</span><input id="named-secret-value" class="secret-value" readonly value="\${escapeText(secretDialog.secret)}"></label><button type="button" data-action="copy-named-secret">Copy</button></div>
             <p role="status">\${escapeText(secretDialog.copyMessage || 'Store this value in a password manager or vault.')}</p>
             <div class="actions"><button class="primary" type="button" data-action="\${emergency ? 'confirm-emergency-copied' : 'confirm-copied'}">\${emergency ? 'I’ve stored it' : 'I’ve copied it'}</button></div>
           </div>
@@ -749,7 +589,7 @@ export function renderAdminPage(user: MockUser): string {
       <div class="grid"><label>Subject <input data-field="user.sub" value="\${escapeText(user.sub)}"></label><label>Name <input data-field="user.name" value="\${escapeText(user.name)}"></label><label>Email <input data-field="user.email" type="email" value="\${escapeText(user.email)}"></label><label>Preferred Username <input data-field="user.preferred_username" value="\${escapeText(user.preferred_username)}"></label></div>
       <label>Roles <textarea data-field="user.rolesText" spellcheck="false">\${escapeText(user.rolesText || '')}</textarea></label>
       <label>Claims JSON <textarea data-field="user.claimsText" spellcheck="false">\${escapeText(user.claimsText || '{}')}</textarea></label>
-      <div class="secret-row"><label>New Password <input data-field="user.newPassword" autocomplete="new-password" type="password" value="\${escapeText(user.newPassword || '')}"></label><button type="button" data-action="generate-user-password">Generate</button><button type="button" data-action="set-user-password" \${user.newPassword ? '' : 'disabled'}>Set</button></div>
+      <div class="secret-row"><label>New Password <input data-field="user.newPassword" autocomplete="new-password" type="\${user.showPassword ? 'text' : 'password'}" value="\${escapeText(user.newPassword || '')}"></label><button type="button" data-action="toggle-user-password">\${user.showPassword ? 'Hide' : 'Show'}</button><button type="button" data-action="generate-user-password">Generate</button><button type="button" data-action="copy-user-password" \${user.newPassword ? '' : 'disabled'}>Copy</button><button type="button" data-action="set-user-password" \${user.newPassword ? '' : 'disabled'}>Set</button></div>
       <div class="actions"><button type="button" data-action="reset-user-mfa">Reset 2FA</button><button type="button" data-action="reset-user-passkeys">Reset Passkeys</button></div>
       \${renderShareTargets(tenant, user)}
       <div class="actions"><button class="danger" type="button" data-action="remove-user">Delete User</button></div>
@@ -766,13 +606,25 @@ export function renderAdminPage(user: MockUser): string {
     // Re-attaches listeners after every render.
     const bind = () => {
       document.querySelectorAll('[data-field]').forEach((element) => {
-        element.addEventListener('change', updateField);
-        if (element.dataset.field === 'named-secret-name') element.addEventListener('input', updateField);
+        const isTextControl = element.tagName === 'TEXTAREA' || (element.tagName === 'INPUT' && element.type !== 'checkbox');
+        if (isTextControl) {
+          element.addEventListener('input', (event) => updateField(event, false));
+          if (element.dataset.field === 'named-secret-name') {
+            element.addEventListener('keydown', (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                createNamedSecret();
+              }
+            });
+          }
+        } else {
+          element.addEventListener('change', (event) => updateField(event, true));
+        }
       });
       document.querySelectorAll('[data-action]').forEach((element) => element.addEventListener('click', handleAction));
     };
     // Applies a changed form field to the editable state object.
-    const updateField = (event) => {
+    const updateField = (event, shouldRender = true) => {
       const field = event.currentTarget.dataset.field;
       const tenant = selectedTenant();
       const client = selectedClient();
@@ -808,9 +660,16 @@ export function renderAdminPage(user: MockUser): string {
       if (field === 'user.preferred_username') user.preferred_username = value.trim();
       if (field === 'user.rolesText') user.rolesText = value;
       if (field === 'user.claimsText') user.claimsText = value;
-      if (field === 'user.newPassword') user.newPassword = value;
+      if (field === 'user.newPassword') {
+        user.newPassword = value;
+        const disabled = !value;
+        const setButton = document.querySelector('[data-action="set-user-password"]');
+        const copyButton = document.querySelector('[data-action="copy-user-password"]');
+        if (setButton) setButton.disabled = disabled;
+        if (copyButton) copyButton.disabled = disabled;
+      }
       if (field === 'selectedShareUserKey') state.selectedShareUserKey = value;
-      render();
+      if (shouldRender) render();
     };
     // Dispatches toolbar/list/action button clicks to their behavior.
     const handleAction = async (event) => {
@@ -838,7 +697,19 @@ export function renderAdminPage(user: MockUser): string {
       if (action === 'remove-client') return removeClient();
       if (action === 'select-user') { state.selectedUserIndex = Number(event.currentTarget.dataset.index); return render(); }
       if (action === 'add-user') return addUser();
-      if (action === 'generate-user-password') { selectedUser().newPassword = 'az_mock-pw_' + randomBase64Url(18); return render(); }
+      if (action === 'toggle-user-password') { selectedUser().showPassword = !selectedUser().showPassword; return render(); }
+      if (action === 'generate-user-password') { selectedUser().newPassword = 'az_mock-pw_' + randomBase64Url(18); selectedUser().showPassword = true; return render(); }
+      if (action === 'copy-user-password') {
+        const password = selectedUser()?.newPassword;
+        if (!password) return;
+        try {
+          await navigator.clipboard.writeText(password);
+          state.status = { type: 'ok', message: 'Password copied to clipboard.' };
+        } catch {
+          state.status = { type: 'error', message: 'Clipboard copy failed. Reveal and copy the password manually.' };
+        }
+        return render();
+      }
       if (action === 'set-user-password') return setUserPassword();
       if (action === 'reset-user-mfa') return resetUserMfa();
       if (action === 'reset-user-passkeys') return resetUserPasskeys();
@@ -896,9 +767,10 @@ export function renderAdminPage(user: MockUser): string {
     };
     // Adds a tenant with one default client and one default user.
     const addTenant = () => {
+      const suffix = Math.random().toString(36).slice(2, 6);
       const tenant = decorate({ tenants: [blankTenant()] }).tenants[0];
-      tenant.clients.push({ clientId: 'new-client', rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: [], redirectUrisText: '', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true });
-      tenant.users.push({ sub: 'new-user', name: 'New User', email: 'user@example.test', preferred_username: 'user@example.test', roles: [], rolesText: '', claims: {}, claimsText: '{}' });
+      tenant.clients.push({ clientId: 'client-' + suffix, rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: ['http://localhost:5173/auth/callback'], redirectUrisText: 'http://localhost:5173/auth/callback', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true });
+      tenant.users.push({ sub: 'user-' + suffix, name: 'New User', email: 'user-' + suffix + '@example.test', preferred_username: 'user-' + suffix + '@example.test', roles: [], rolesText: '', claims: {}, claimsText: '{}', newPassword: '' });
       state.editable.tenants.push(tenant);
       state.selectedTenantId = tenant.tenantId; render();
     };
@@ -906,7 +778,15 @@ export function renderAdminPage(user: MockUser): string {
     const duplicateTenant = () => {
       const tenant = clone(selectedTenant());
       tenant.tenantId += '-copy'; tenant.displayName += ' Copy';
-      state.editable.tenants.push(tenant); state.selectedTenantId = tenant.tenantId; render();
+      for (const client of tenant.clients) {
+        client.clientSecret = '';
+        client.clientSecrets = [];
+        client.rotationSecretMetadata = [];
+      }
+      state.editable.tenants.push(tenant);
+      state.selectedTenantId = tenant.tenantId;
+      state.status = { type: 'ok', message: 'Tenant duplicated. Configure new client secrets before saving if needed.' };
+      render();
     };
     // Removes the selected tenant after confirmation.
     const removeTenant = () => {
@@ -916,7 +796,8 @@ export function renderAdminPage(user: MockUser): string {
     };
     // Adds a client to the selected tenant.
     const addClient = () => {
-      selectedTenant().clients.push({ clientId: 'new-client', clientSecret: '', clientSecrets: [], rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: [], redirectUrisText: '', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true });
+      const suffix = Math.random().toString(36).slice(2, 6);
+      selectedTenant().clients.push({ clientId: 'client-' + suffix, clientSecret: '', clientSecrets: [], rotationAllowedNames: [], rotationAllowedNamesText: '', clientSecretLifetimeDaysText: '', rotationSecretMetadata: [], redirectUris: ['http://localhost:5173/auth/callback'], redirectUrisText: 'http://localhost:5173/auth/callback', allowedScopes: ['openid', 'profile', 'email'], allowedScopesText: 'openid profile email', enabled: true });
       state.selectedClientIndex = selectedTenant().clients.length - 1; render();
     };
     // Opens the named-secret creation dialog for the selected client.
@@ -1062,7 +943,8 @@ export function renderAdminPage(user: MockUser): string {
     };
     // Adds a user to the selected tenant.
     const addUser = () => {
-      selectedTenant().users.push({ sub: 'new-user', name: 'New User', email: 'user@example.test', preferred_username: 'user@example.test', roles: [], rolesText: '', claims: {}, claimsText: '{}' });
+      const suffix = Math.random().toString(36).slice(2, 6);
+      selectedTenant().users.push({ sub: 'user-' + suffix, name: 'New User', email: 'user-' + suffix + '@example.test', preferred_username: 'user-' + suffix + '@example.test', roles: [], rolesText: '', claims: {}, claimsText: '{}', newPassword: '' });
       state.selectedUserIndex = selectedTenant().users.length - 1; render();
     };
     // Removes the selected user after confirmation.
@@ -1079,7 +961,7 @@ export function renderAdminPage(user: MockUser): string {
         const response = await fetch('/internal/admin/api/passwords', { method: 'POST', headers: adminJsonHeaders(), body: JSON.stringify({ tenant_id: tenant.tenantId, user_sub: user.sub, password: user.newPassword }) });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error_description || 'Unable to set password');
-        user.newPassword = ''; state.status = { type: 'ok', message: 'Password updated.' };
+        user.newPassword = ''; user.showPassword = false; state.status = { type: 'ok', message: 'Password updated.' };
       } catch (error) {
         state.status = { type: 'error', message: error.message };
       }

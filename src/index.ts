@@ -28,9 +28,19 @@ if (process.env.OIDC_MOCK_ROTATION_API_TOKEN) {
 }
 const rotationManagerId = process.env.OIDC_MOCK_ROTATION_MANAGER_ID || "configured-secret-manager";
 const rotationApiAllowlist = parseClientSecretRotationAllowlist(process.env.OIDC_MOCK_ROTATION_ALLOWLIST);
-const sessionSecret = process.env.OIDC_MOCK_SESSION_SECRET ?? loadOrCreateSessionSecret(
-  path.join(path.dirname(path.resolve(configPath)), "session-secret")
-);
+const configuredSessionSecret = process.env.OIDC_MOCK_SESSION_SECRET;
+let sessionSecret: string;
+if (configuredSessionSecret !== undefined) {
+  const trimmedSecret = configuredSessionSecret.trim();
+  if (trimmedSecret.length < 32) {
+    throw new Error("OIDC_MOCK_SESSION_SECRET must contain at least 32 characters");
+  }
+  sessionSecret = trimmedSecret;
+} else {
+  sessionSecret = loadOrCreateSessionSecret(
+    path.join(path.dirname(path.resolve(configPath)), "session-secret")
+  );
+}
 let config = loadConfig(configPath);
 const rotationStorePath = path.join(path.dirname(path.resolve(configPath)), "client-secret-rotations.json");
 const rotationStoreExists = fs.existsSync(rotationStorePath);

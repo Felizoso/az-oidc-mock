@@ -126,14 +126,16 @@ function identifyPolicy(req: Request): RateLimitPolicy | undefined {
 }
 
 function readLoginPrincipal(body: Record<string, unknown>): string | undefined {
-  const challengePrincipal = readChallengePrincipal(body.mfa_challenge) ?? readChallengePrincipal(body.passkey_challenge);
-  if (challengePrincipal) return challengePrincipal;
+  const mfaPrincipal = readChallengePrincipal(body.mfa_challenge);
+  if (mfaPrincipal) return mfaPrincipal;
 
   const username = readString(body.username)?.trim().toLowerCase();
   if (username) return `username:${username}`;
 
   const subject = readString(body.user_sub);
-  return subject ? `subject:${subject}` : undefined;
+  if (subject) return `subject:${subject}`;
+
+  return readChallengePrincipal(body.passkey_challenge);
 }
 
 function readPasskeyPrincipal(body: Record<string, unknown>): string | undefined {

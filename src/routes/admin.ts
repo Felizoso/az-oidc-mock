@@ -4,7 +4,7 @@ import type { AppConfig, MockClient, MockTenant, MockUser } from "../config.js";
 import { saveConfig } from "../config.js";
 import { constantTimeEqual, getSessionUser, setSessionUser } from "../oidc/session.js";
 import { createCodeChallenge, verifyCodeVerifier } from "../oidc/pkce.js";
-import { resolveEffectiveUser } from "../oidc/users.js";
+import { listEffectiveUsers, resolveEffectiveUser } from "../oidc/users.js";
 import { ClientSecretRotationError } from "../oidc/client-secret-rotation.js";
 import { findClient, findTenant, findUser, validateRedirectUri, validateScopes } from "../oidc/validation.js";
 import { renderAdminPage, renderAdminSetupPage } from "../views/admin.js";
@@ -38,7 +38,7 @@ export function registerAdminRoutes(app: Express, context: RouteContext): void {
     }
 
     const sessionUser = getSessionUser(req, config, setup.tenant, context.sessionSecret, context.passkeyStore);
-    if (!sessionUser) {
+    if (!sessionUser || (setup.tenant.twoFactorMandatory && sessionUser.authLevel !== "mfa")) {
       const transaction = context.state.createPkceTransaction();
       if (!transaction) {
         res.setHeader("Retry-After", "60");
@@ -112,6 +112,8 @@ export function registerAdminRoutes(app: Express, context: RouteContext): void {
       res.status(auth.status).json({ error: auth.error, error_description: auth.description });
       return;
     }
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Pragma", "no-cache");
     res.json({
       config: redactConfigSecrets(context.getConfig(), context.clientSecretRotationStore),
       authStatus: createAuthStatus(context.getConfig(), context),
@@ -142,7 +144,15 @@ export function registerAdminRoutes(app: Express, context: RouteContext): void {
     const nextConfig = body.config;
     try {
       // Preserve stored secrets when the UI submits redacted secret placeholders.
-      const saved = saveConfig(context.configPath, mergeMaskedClientSecrets(context.getConfig(), nextConfig as AppConfig));
+      const merged = mergeMaskedClientSecrets(context.getConfig(), nextConfig as AppConfig);
+      const nextSetup = getAdminSetup(merged);
+      if (!nextSetup.ok) {
+        throw new Error(`Cannot save config because it would lock out the admin UI: ${nextSetup.description}`);
+      }
+      if (!listEffectiveUsers(merged, nextSetup.tenant).some((entry) => isAdminUser(entry.user))) {
+        throw new Error(`Cannot save config because it would lock out the admin UI: ${adminAccessDescription()}`);
+      }
+      const saved = saveConfig(context.configPath, merged);
       context.onConfigSaved?.(saved);
       context.logger.info("admin config saved", { userSub: auth.user.sub, tenantCount: saved.tenants.length });
       res.json({ config: redactConfigSecrets(saved, context.clientSecretRotationStore), authStatus: createAuthStatus(saved, context) });
@@ -301,10 +311,17 @@ export function registerAdminRoutes(app: Express, context: RouteContext): void {
     const password = readString(body.password);
     const tenant = tenantId ? findTenant(config, tenantId) : undefined;
     const user = tenant && userSub ? findUser(tenant, userSub) : undefined;
-    if (!tenant || !user || !password) {
+    if (!tenantId || !userSub || !password) {
       res.status(400).json({
         error: "invalid_request",
         error_description: "tenant_id, user_sub, and password are required"
+      });
+      return;
+    }
+    if (!tenant || !user) {
+      res.status(400).json({
+        error: "invalid_request",
+        error_description: "Save the configuration before setting a password for a new or renamed user or tenant"
       });
       return;
     }
@@ -450,10 +467,10 @@ function mergeMaskedClientSecrets(currentConfig: AppConfig, nextConfig: AppConfi
         ...tenant,
         clients: tenant.clients.map((client) => {
           const currentClient = currentTenant ? findClient(currentTenant, client.clientId) : undefined;
-          // A missing or masked secret means "keep the existing secret" when one exists.
-          if ((client.clientSecret === undefined || client.clientSecret === SECRET_MASK) && currentClient?.clientSecret) {
+          // Only the redacted placeholder preserves the existing secret; an empty/omitted value clears it.
+          if (client.clientSecret === SECRET_MASK && currentClient?.clientSecret) {
             client.clientSecret = currentClient.clientSecret;
-          } else if (client.clientSecret === SECRET_MASK) {
+          } else if (client.clientSecret === SECRET_MASK || client.clientSecret === "") {
             client.clientSecret = undefined;
           }
 
@@ -516,7 +533,7 @@ function getAdminRequestUser(
   }
 
   const sessionUser = getSessionUser(req, config, setup.tenant, sessionSecret, passkeyStore);
-  if (!sessionUser) {
+  if (!sessionUser || (setup.tenant.twoFactorMandatory && sessionUser.authLevel !== "mfa")) {
     return { ok: false, status: 401, error: "login_required", description: "Sign in with the internal tenant first" };
   }
   if (!isAdminUser(sessionUser.user)) {

@@ -178,6 +178,13 @@ export async function verifyAccessToken(input: {
         description: "Token audience is missing"
       };
     }
+    if (typeof payload.scp !== "string") {
+      return {
+        ok: false,
+        error: "invalid_token",
+        description: "Token is not an access token"
+      };
+    }
 
     return { ok: true, claims: payload };
   } catch (error) {
@@ -201,7 +208,7 @@ function signJwt(claims: Record<string, unknown>, keys: SigningKeys): Promise<st
 /**
  * Removes custom claims that would otherwise overwrite protected JWT claims.
  */
-function customClaims(claims: Record<string, unknown>): Record<string, unknown> {
+export function customClaims(claims: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(claims).filter(([key]) => !RESERVED_CLAIMS.has(key))
   );

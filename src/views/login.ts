@@ -34,32 +34,44 @@ export type PasskeyLoginView = {
 /**
  * Renders the login page for an authorization request.
  */
-export function renderLoginPage(tenant: MockTenant, params: Record<string, string>, error?: string, users = tenant.users): string {
+export function renderLoginPage(
+  tenant: MockTenant,
+  params: Record<string, string>,
+  error?: string,
+  users = tenant.users,
+  username?: string
+): string {
   const hiddenFields = Object.entries(params)
     .map(([key, value]) => `<input type="hidden" name="${escapeHtml(key)}" value="${escapeHtml(value)}">`)
     .join("\n");
+  const hasPasskeys = tenant.passkeysEnabled || tenant.passkeysMandatory;
 
   const formContent = tenant.secure ? `
       ${error ? `<div class="error" role="alert">${escapeHtml(error)}</div>` : ""}
+      ${hasPasskeys ? `<div id="passkey-error" class="error" role="alert" hidden></div>` : ""}
       <label>
-        <span>Email</span>
-        <input name="username" type="email" autocomplete="username" required autofocus>
+        <span>Email or username</span>
+        <input name="username" type="text" inputmode="email" value="${escapeHtml(username ?? "")}" autocomplete="${hasPasskeys ? "username webauthn" : "username"}" required autofocus>
       </label>
       <label>
         <span>Password</span>
         <input name="password" type="password" autocomplete="current-password" required>
       </label>
       <button class="primary" type="submit">Sign in</button>
-      ${tenant.passkeysEnabled || tenant.passkeysMandatory ? `<button class="secondary" type="button" id="passkey-login">Use passkey</button>` : ""}`
-    : users
-      .map(
-        (user) => `
+      ${hasPasskeys ? `<button class="secondary" type="button" id="passkey-login">Use passkey</button>` : ""}`
+    : users.length > 0
+      ? `
+      ${error ? `<div class="error" role="alert">${escapeHtml(error)}</div>` : ""}
+      ${users
+        .map(
+          (user) => `
         <button class="user" type="submit" name="user_sub" value="${escapeHtml(user.sub)}">
           <span>${escapeHtml(user.name)}</span>
           <small>${escapeHtml(user.preferred_username)}</small>
         </button>`
-      )
-      .join("\n");
+        )
+        .join("\n")}`
+      : `<div class="error" role="alert">No mock users are configured for this tenant.</div>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -77,15 +89,16 @@ export function renderLoginPage(tenant: MockTenant, params: Record<string, strin
     form { display: grid; gap: 10px; padding: 18px; }
     label { display: grid; gap: 6px; color: #334155; font-weight: 600; }
     input { width: 100%; box-sizing: border-box; border: 1px solid #cbd5e1; border-radius: 6px; padding: 11px 12px; font: inherit; }
-    input:focus { outline: 2px solid #99c2f2; border-color: #2878d8; }
+    input:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; border-color: #1d4ed8; }
     button { appearance: none; border-radius: 6px; font: inherit; font-weight: 650; padding: 12px 14px; cursor: pointer; }
-    .primary { border: 0; background: #2878d8; color: #fff; }
-    .primary:hover { background: #1f66bd; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .primary { border: 0; background: #1f66bd; color: #fff; }
+    .primary:hover:not(:disabled) { background: #185199; }
     .secondary { border: 1px solid #cbd5e1; background: #fff; color: #172033; }
-    .secondary:hover { border-color: #2878d8; background: #f7fbff; }
+    .secondary:hover:not(:disabled) { border-color: #1f66bd; background: #f7fbff; }
     .error { border: 1px solid #f0b8b8; border-radius: 6px; background: #fff5f5; color: #9b1c1c; padding: 10px 12px; }
     .user { appearance: none; width: 100%; border: 1px solid #d9e0ea; border-radius: 8px; background: #fff; text-align: left; padding: 14px 16px; cursor: pointer; }
-    .user:hover { border-color: #2878d8; background: #f7fbff; }
+    .user:hover { border-color: #1f66bd; background: #f7fbff; }
     .user span { display: block; font-weight: 650; color: #142033; }
     .user small { display: block; margin-top: 3px; color: #617085; }
   </style>
@@ -101,7 +114,7 @@ export function renderLoginPage(tenant: MockTenant, params: Record<string, strin
       ${formContent}
     </form>
   </main>
-  ${tenant.secure && (tenant.passkeysEnabled || tenant.passkeysMandatory) ? renderPasskeyLoginScript(tenant, params) : ""}
+  ${tenant.secure && hasPasskeys ? renderPasskeyLoginScript(tenant, params) : ""}
 </body>
 </html>`;
 }
@@ -130,8 +143,12 @@ export function renderPasskeyPage(tenant: MockTenant, view: PasskeyLoginView): s
     p { margin: 8px 0 0; color: #526070; line-height: 1.5; }
     form, .body { display: grid; gap: 12px; padding: 18px; }
     button { appearance: none; border-radius: 6px; font: inherit; font-weight: 650; padding: 12px 14px; cursor: pointer; }
-    .primary { border: 0; background: #2878d8; color: #fff; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    button:focus-visible, a:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+    .primary { border: 0; background: #1f66bd; color: #fff; }
+    .primary:hover:not(:disabled) { background: #185199; }
     .secondary { border: 1px solid #cbd5e1; background: #fff; color: #172033; }
+    .secondary:hover:not(:disabled) { border-color: #1f66bd; background: #f7fbff; }
     .error { border: 1px solid #f0b8b8; border-radius: 6px; background: #fff5f5; color: #9b1c1c; padding: 10px 12px; }
     .hint { color: #526070; font-size: 14px; line-height: 1.5; }
   </style>
@@ -144,17 +161,27 @@ export function renderPasskeyPage(tenant: MockTenant, view: PasskeyLoginView): s
     </header>
     <div class="body">
       ${error}
+      <div id="passkey-error" class="error" role="alert" hidden></div>
       <p class="hint">Your browser or device will ask you to create a passkey for this account.</p>
       <button class="primary" type="button" id="setup-passkey">Set Up Passkey</button>
       ${view.mandatory ? "" : `<form method="post" action="/${encodeURIComponent(tenant.tenantId)}/login">${hiddenFields}<input type="hidden" name="passkey_challenge" value="${escapeHtml(view.challenge)}"><button class="secondary" type="submit" name="passkey_action" value="continue">Continue without passkey</button></form>`}
     </div>
   </main>
   <script>
-    const challenge = ${JSON.stringify(view.challenge)};
+    const challenge = ${serializeJsonForScript(view.challenge)};
     // WebAuthn uses ArrayBuffer values, while the server transports them as base64url strings.
     const decode = (value) => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=')), (char) => char.charCodeAt(0));
     const encode = (value) => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '');
-    document.getElementById('setup-passkey').addEventListener('click', async () => {
+    const setupButton = document.getElementById('setup-passkey');
+    const errorBanner = document.getElementById('passkey-error');
+    const showError = (message) => {
+      if (!errorBanner) return;
+      errorBanner.textContent = message;
+      errorBanner.hidden = !message;
+    };
+    setupButton.addEventListener('click', async () => {
+      showError('');
+      setupButton.disabled = true;
       try {
         // Fetch signed registration options, invoke the browser authenticator, then save it.
         const optionsResponse = await fetch('/${encodeURIComponent(tenant.tenantId)}/passkeys/register/options', {
@@ -185,7 +212,9 @@ export function renderPasskeyPage(tenant: MockTenant, view: PasskeyLoginView): s
         if (!verifyResponse.ok) throw new Error(result.error_description || 'Unable to save passkey');
         location.assign(result.redirect);
       } catch (error) {
-        alert(error.message || String(error));
+        showError(error && error.message ? error.message : String(error));
+      } finally {
+        setupButton.disabled = false;
       }
     });
   </script>
@@ -219,13 +248,13 @@ export function renderMfaPage(tenant: MockTenant, view: MfaLoginView): string {
     form { display: grid; gap: 12px; padding: 18px; }
     label { display: grid; gap: 6px; color: #334155; font-weight: 600; }
     input { width: 100%; box-sizing: border-box; border: 1px solid #cbd5e1; border-radius: 6px; padding: 11px 12px; font: inherit; }
-    input:focus { outline: 2px solid #99c2f2; border-color: #2878d8; }
+    input:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; border-color: #1d4ed8; }
     .actions { display: flex; flex-wrap: wrap; gap: 10px; }
     button { appearance: none; border-radius: 6px; font: inherit; font-weight: 650; padding: 12px 14px; cursor: pointer; }
-    .primary { border: 0; background: #2878d8; color: #fff; }
-    .primary:hover { background: #1f66bd; }
+    .primary { border: 0; background: #1f66bd; color: #fff; }
+    .primary:hover { background: #185199; }
     .secondary { border: 1px solid #cbd5e1; background: #fff; color: #172033; }
-    .secondary:hover { border-color: #2878d8; background: #f7fbff; }
+    .secondary:hover { border-color: #1f66bd; background: #f7fbff; }
     .error { border: 1px solid #f0b8b8; border-radius: 6px; background: #fff5f5; color: #9b1c1c; padding: 10px 12px; }
     .secret { border: 1px solid #d7dde8; border-radius: 6px; background: #f8fafc; padding: 12px; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #172033; }
     .hint { color: #526070; font-size: 14px; line-height: 1.5; }
@@ -272,7 +301,10 @@ function renderMfaBody(view: MfaLoginView, error: string): string {
         <span>Authenticator Code</span>
         <input name="mfa_code" inputmode="numeric" pattern="[0-9 ]{6,}" autocomplete="one-time-code" required autofocus>
       </label>
-      <button class="primary" type="submit" name="mfa_action" value="setup">Verify and continue</button>`;
+      <div class="actions">
+        <button class="primary" type="submit" name="mfa_action" value="setup">Verify and continue</button>
+        ${view.mandatory ? "" : `<button class="secondary" type="submit" name="mfa_action" value="continue" formnovalidate>Continue without 2FA</button>`}
+      </div>`;
   }
 
   return `
@@ -289,16 +321,27 @@ function renderMfaBody(view: MfaLoginView, error: string): string {
  */
 function renderPasskeyLoginScript(tenant: MockTenant, params: Record<string, string>): string {
   return `<script>
-    const passkeyParams = ${JSON.stringify(params)};
+    const passkeyParams = ${serializeJsonForScript(params)};
     // WebAuthn uses ArrayBuffer values, while the server transports them as base64url strings.
     const decode = (value) => Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=')), (char) => char.charCodeAt(0));
     const encode = (value) => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/g, '');
-    document.getElementById('passkey-login')?.addEventListener('click', async () => {
-      const username = document.querySelector('input[name="username"]').value;
+    const passkeyButton = document.getElementById('passkey-login');
+    const errorBanner = document.getElementById('passkey-error');
+    const showError = (message) => {
+      if (!errorBanner) return;
+      errorBanner.textContent = message;
+      errorBanner.hidden = !message;
+    };
+    passkeyButton?.addEventListener('click', async () => {
+      const usernameInput = document.querySelector('input[name="username"]');
+      const username = usernameInput ? usernameInput.value.trim() : '';
       if (!username) {
-        document.querySelector('input[name="username"]').focus();
+        showError('Enter your email or username to use a passkey.');
+        usernameInput?.focus();
         return;
       }
+      showError('');
+      passkeyButton.disabled = true;
       try {
         // Fetch allowed credentials, ask the browser to sign in, then complete authorization.
         const optionsResponse = await fetch('/${encodeURIComponent(tenant.tenantId)}/passkeys/authenticate/options', {
@@ -329,10 +372,24 @@ function renderPasskeyLoginScript(tenant: MockTenant, params: Record<string, str
         if (!verifyResponse.ok) throw new Error(result.error_description || 'Unable to verify passkey');
         location.assign(result.redirect);
       } catch (error) {
-        alert(error.message || String(error));
+        showError(error && error.message ? error.message : String(error));
+      } finally {
+        passkeyButton.disabled = false;
       }
     });
   </script>`;
+}
+
+/**
+ * Serializes JSON safely for embedding inside an inline HTML <script> tag.
+ */
+function serializeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e")
+    .replaceAll("&", "\\u0026")
+    .replaceAll("\u2028", "\\u2028")
+    .replaceAll("\u2029", "\\u2029");
 }
 
 /**

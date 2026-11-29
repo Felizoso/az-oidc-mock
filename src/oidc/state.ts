@@ -55,6 +55,7 @@ export class OidcState {
   private authorizationCodes = new Map<string, AuthorizationCode>();
   private refreshTokens = new Map<string, RefreshToken>();
   private pkceTransactions = new Map<string, { verifier: string; expiresAt: number }>();
+  private usedWebauthnChallenges = new Map<string, number>();
 
   /**
    * Creates state storage and hydrates persisted refresh tokens when configured.
@@ -67,6 +68,12 @@ export class OidcState {
    * Creates a one-time authorization code for a validated authorization request.
    */
   createCode(request: AuthorizationRequest, userSub: string, auth: AuthContext, authTime?: number): string {
+    this.pruneAuthorizationCodes();
+    while (this.authorizationCodes.size >= 10_000) {
+      const oldest = this.authorizationCodes.keys().next().value;
+      if (!oldest) break;
+      this.authorizationCodes.delete(oldest);
+    }
     const code = randomToken();
     this.authorizationCodes.set(code, {
       ...request,
@@ -133,7 +140,10 @@ export class OidcState {
    */
   getRefreshToken(token: string): RefreshToken | undefined {
     const entry = this.refreshTokens.get(token);
-    if (!entry || entry.expiresAt < Date.now()) {
+    if (!entry) {
+      return undefined;
+    }
+    if (entry.expiresAt < Date.now()) {
       this.refreshTokens.delete(token);
       this.saveRefreshTokens();
       return undefined;
@@ -145,8 +155,9 @@ export class OidcState {
    * Removes a refresh token from the in-memory store.
    */
   revokeRefreshToken(token: string): void {
-    this.refreshTokens.delete(token);
-    this.saveRefreshTokens();
+    if (this.refreshTokens.delete(token)) {
+      this.saveRefreshTokens();
+    }
   }
 
   /**
@@ -196,6 +207,38 @@ export class OidcState {
       refreshTokens: [...this.refreshTokens.values()]
     };
     writePrivateFileAtomically(this.refreshTokenStorePath, JSON.stringify(payload, null, 2));
+  }
+
+  /**
+   * Marks a WebAuthn challenge as consumed once; returns false if already used.
+   */
+  consumeWebauthnChallenge(challenge: string, expiresAt: number): boolean {
+    const now = Date.now();
+    for (const [key, exp] of this.usedWebauthnChallenges) {
+      if (exp < now) {
+        this.usedWebauthnChallenges.delete(key);
+      }
+    }
+    if (this.usedWebauthnChallenges.has(challenge)) {
+      return false;
+    }
+    if (this.usedWebauthnChallenges.size >= 10_000) {
+      const oldest = this.usedWebauthnChallenges.keys().next().value;
+      if (oldest) {
+        this.usedWebauthnChallenges.delete(oldest);
+      }
+    }
+    this.usedWebauthnChallenges.set(challenge, expiresAt);
+    return true;
+  }
+
+  private pruneAuthorizationCodes(): void {
+    const now = Date.now();
+    for (const [code, entry] of this.authorizationCodes) {
+      if (entry.expiresAt < now) {
+        this.authorizationCodes.delete(code);
+      }
+    }
   }
 
   private prunePkceTransactions(): void {

@@ -139,14 +139,11 @@ export class MfaStore {
 
     const resolved = path.resolve(this.storePath);
     ensurePrivateFilePermissions(resolved);
-    try {
-      const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
-      return Array.isArray(parsed)
-        ? parsed.filter(isMfaRecord)
-        : [];
-    } catch {
-      return [];
+    const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
+    if (!Array.isArray(parsed) || !parsed.every(isMfaRecord)) {
+      throw new Error(`Invalid MFA store format: ${resolved}`);
     }
+    return parsed;
   }
 
   /**

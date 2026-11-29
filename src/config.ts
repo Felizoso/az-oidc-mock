@@ -79,7 +79,7 @@ const clientSchema = z.object({
 });
 
 const tenantSchema = z.object({
-  tenantId: z.string().min(1),
+  tenantId: z.string().regex(/^[A-Za-z0-9._-]+$/, "tenantId may only contain letters, numbers, '.', '_', and '-'"),
   displayName: z.string().min(1),
   clients: z.array(clientSchema).min(1),
   users: z.array(userSchema).default([]),
@@ -467,6 +467,20 @@ function validateConfigUniqueness(config: AppConfig): void {
         throw new Error(`Duplicate deviceId "${device.deviceId}" in tenant "${tenant.tenantId}"`);
       }
       deviceIds.add(device.deviceId);
+    }
+
+    const userSubs = new Set<string>();
+    const usernames = new Set<string>();
+    for (const user of tenant.users) {
+      if (userSubs.has(user.sub)) {
+        throw new Error(`Duplicate user sub "${user.sub}" in tenant "${tenant.tenantId}"`);
+      }
+      userSubs.add(user.sub);
+      const normalizedUsername = user.preferred_username.toLowerCase();
+      if (usernames.has(normalizedUsername)) {
+        throw new Error(`Duplicate preferred_username "${user.preferred_username}" in tenant "${tenant.tenantId}"`);
+      }
+      usernames.add(normalizedUsername);
     }
   }
 

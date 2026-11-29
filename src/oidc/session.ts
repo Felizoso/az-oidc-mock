@@ -27,13 +27,13 @@ export function getSessionUser(
   sessionSecret: string,
   passkeyStore?: PasskeyStore
 ): SessionUser | undefined {
-  const cookie = parseCookies(req.header("cookie"))[`az_oidc_mock_${tenant.tenantId}`];
+  const cookie = readCookie(req.header("cookie"), `az_oidc_mock_${tenant.tenantId}`);
   const session = cookie ? verifySessionCookie(cookie, tenant.tenantId, sessionSecret) : undefined;
   if (!session) {
     return undefined;
   }
   const resolvedUser = resolveEffectiveUser(config, tenant, session.userSub);
-  if (resolvedUser && tenant.passkeysMandatory && !passkeyStore?.isEnrolled(resolvedUser.homeTenant.tenantId, resolvedUser.user.sub)) {
+  if (resolvedUser && tenant.secure && tenant.passkeysMandatory && !passkeyStore?.isEnrolled(resolvedUser.homeTenant.tenantId, resolvedUser.user.sub)) {
     return undefined;
   }
   return resolvedUser ? { user: resolvedUser.user, authLevel: session.authLevel, authTime: session.authTime } : undefined;
@@ -57,7 +57,7 @@ export function setSessionUser(
     httpOnly: true,
     sameSite: "lax",
     secure: isSecureRequest(req, config),
-    path: `/${tenant.tenantId}`,
+    path: `/${encodeURIComponent(tenant.tenantId)}`,
     maxAge
   });
 }
@@ -108,7 +108,7 @@ export function clearSessionUser(req: Request, res: Response, config: AppConfig,
     httpOnly: true,
     sameSite: "lax",
     secure: isSecureRequest(req, config),
-    path: `/${tenantId}`
+    path: `/${encodeURIComponent(tenantId)}`
   });
 }
 
@@ -157,20 +157,6 @@ export function constantTimeEqual(actualValue: string, expectedValue: string): b
   const actual = Buffer.from(actualValue);
   const expected = Buffer.from(expectedValue);
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
-}
-
-/**
- * Parses a Cookie header into decoded cookie name/value pairs.
- */
-function parseCookies(header?: string): Record<string, string> {
-  if (!header) return {};
-  return Object.fromEntries(
-    header
-      .split(";")
-      .map((part) => part.trim().split("="))
-      .filter(([key, value]) => key && value)
-      .map(([key, value]) => [key, decodeURIComponent(value)])
-  );
 }
 
 /**
@@ -241,7 +227,7 @@ function createSessionCookie(
   expiresAt: number,
   sessionSecret: string
 ): string {
-  const payload = base64UrlJson({ tenantId, userSub, authLevel, authTime, expiresAt });
+  const payload = base64UrlJson({ purpose: "session", tenantId, userSub, authLevel, authTime, expiresAt });
   const signature = signSessionPayload(payload, sessionSecret);
   return `v1.${payload}.${signature}`;
 }
@@ -254,8 +240,8 @@ function verifySessionCookie(
   tenantId: string,
   sessionSecret: string
 ): { userSub: string; authLevel: AuthLevel; authTime?: number } | undefined {
-  const [version, payload, signature] = cookie.split(".");
-  if (version !== "v1" || !payload || !signature) {
+  const [version, payload, signature, extra] = cookie.split(".");
+  if (version !== "v1" || !payload || !signature || extra !== undefined) {
     return undefined;
   }
 
@@ -267,6 +253,7 @@ function verifySessionCookie(
   // The payload is trusted only after the HMAC has been checked.
   const decoded = parseBase64UrlJson(payload);
   if (
+    decoded?.purpose !== "session" ||
     decoded?.tenantId !== tenantId ||
     typeof decoded.userSub !== "string" ||
     typeof decoded.expiresAt !== "number" ||
@@ -282,10 +269,10 @@ function verifySessionCookie(
 }
 
 /**
- * Signs a session payload with the shared session secret.
+ * Signs a session payload with the shared session secret and domain separator.
  */
 function signSessionPayload(payload: string, sessionSecret: string): string {
-  return crypto.createHmac("sha256", sessionSecret).update(payload).digest("base64url");
+  return crypto.createHmac("sha256", sessionSecret).update(`session\n${payload}`).digest("base64url");
 }
 
 /**

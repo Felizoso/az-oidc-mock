@@ -1,5 +1,6 @@
 import type { Express, Request, Response } from "express";
 import crypto from "node:crypto";
+import QRCode from "qrcode";
 import type { AppConfig, MockClient, MockTenant, MockUser } from "../config.js";
 import { tenantIssuer } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -83,6 +84,18 @@ type MfaChallenge = {
 
 type PasskeyChallengePurpose = "passkey-setup" | "passkey-register" | "passkey-auth";
 
+type ClientAuthenticationMethod = "client_secret_basic" | "client_secret_post" | "none";
+
+type ClientAuthenticationResult =
+  | { ok: true; client: MockClient }
+  | {
+    ok: false;
+    clientId?: string;
+    clientAuthMethod: ClientAuthenticationMethod;
+    clientSecretProvided: boolean;
+    reason: "missing_client_id" | "unknown_client" | "client_disabled" | "client_secret_missing" | "client_secret_invalid";
+};
+
 type PasskeyChallenge = {
   purpose: PasskeyChallengePurpose;
   tenantId: string;
@@ -123,7 +136,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
   /**
    * Handles authorization requests and either reuses a session or renders login.
    */
-  app.get("/:tenantId/oauth2/v2.0/authorize", (req, res) => {
+  app.get("/:tenantId/oauth2/v2.0/authorize", async (req, res) => {
     const config = context.getConfig();
     const tenant = getTenantOr404(config, req, res);
     if (!tenant) return;
@@ -183,7 +196,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
             return;
           }
           const csrfToken = getOrCreateLoginCsrfToken(req, res, config, tenant, context.sessionSecret);
-          const mfa = handleMfaLoginStep({
+          const mfa = await handleMfaLoginStep({
             tenant,
             user: resolvedSessionUser,
             validation,
@@ -241,7 +254,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
   /**
    * Handles password/user-picker login, MFA steps, optional passkey setup, and code issuance.
    */
-  app.post("/:tenantId/login", (req, res) => {
+  app.post("/:tenantId/login", async (req, res) => {
     const config = context.getConfig();
     const tenant = getTenantOr404(config, req, res);
     if (!tenant) return;
@@ -343,7 +356,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     }
 
     // MFA is evaluated before passkey setup, so mandatory MFA cannot be bypassed by enrollment.
-    const mfa = handleMfaLoginStep({
+    const mfa = await handleMfaLoginStep({
       tenant,
       user: login.user,
       validation,
@@ -619,10 +632,10 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       clientId: body.client_id
     });
 
-    let client: MockClient | undefined;
+    let clientAuthentication: ClientAuthenticationResult;
     try {
       context.clientSecretRotationStore?.synchronizeConfig(config);
-      client = authenticateClient(tenant, req, context.clientSecretRotationStore);
+      clientAuthentication = authenticateClient(tenant, req, context.clientSecretRotationStore);
     } catch (error) {
       context.logger.error("client secret verification storage failed", {
         tenantId: tenant.tenantId,
@@ -631,14 +644,19 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       sendTokenError(res, "temporarily_unavailable", "Client authentication is temporarily unavailable", 503);
       return;
     }
-    if (!client) {
+    if (!clientAuthentication.ok) {
       context.logger.warn("token request rejected due to client authentication failure", {
         tenantId: tenant.tenantId,
-        clientId: body.client_id
+        ...(clientAuthentication.clientId ? { clientId: clientAuthentication.clientId } : {}),
+        grantType: readString(body.grant_type),
+        clientAuthMethod: clientAuthentication.clientAuthMethod,
+        clientSecretProvided: clientAuthentication.clientSecretProvided,
+        reason: clientAuthentication.reason
       });
       sendTokenError(res, "invalid_client", "Client authentication failed", 401);
       return;
     }
+    const client = clientAuthentication.client;
 
     const grantType = readString(body.grant_type);
     if (grantType === "authorization_code") {
@@ -1067,6 +1085,15 @@ function redirectWithCode(
   res.redirect(createCodeRedirectUrl(oidcState, tenantId, client, request, userSub, auth, authTime));
 }
 
+async function createTotpQrCodeDataUrl(otpauthUri: string): Promise<string> {
+  return QRCode.toDataURL(otpauthUri, {
+    errorCorrectionLevel: "M",
+    margin: 2,
+    width: 240,
+    color: { dark: "#172033", light: "#ffffff" }
+  });
+}
+
 /**
  * Creates the authorization-code callback URL without writing to the response.
  */
@@ -1106,7 +1133,7 @@ function createCodeRedirectUrl(
 /**
  * Handles optional and mandatory TOTP steps after primary login succeeds.
  */
-function handleMfaLoginStep(args: {
+async function handleMfaLoginStep(args: {
   tenant: MockTenant;
   user: ResolvedUser;
   validation: { client: MockClient; request: ValidatedAuthorizeRequest };
@@ -1118,7 +1145,7 @@ function handleMfaLoginStep(args: {
   config: AppConfig;
   auth: AuthContext;
   csrfToken: string;
-}): { complete: true; auth: AuthContext } | { complete: false } {
+}): Promise<{ complete: true; auth: AuthContext } | { complete: false }> {
   args.res.setHeader("Cache-Control", "no-store");
   const mfaRequiredByRequest = args.validation.request.acr === MFA_ACR && !satisfiesRequestedAcr(args.validation.request, args.auth);
   const mfaEnabled = mfaRequiredByRequest || args.tenant.twoFactorEnabled || args.tenant.twoFactorMandatory;
@@ -1155,17 +1182,19 @@ function handleMfaLoginStep(args: {
           auth: args.challenge.auth,
           setupSecret: secret
         }, args.sessionSecret);
+        const otpauthUri = createTotpUri({
+          issuer: totpIssuer(args.config),
+          tenantId: mfaTenantId,
+          accountName: user.preferred_username,
+          secret
+        });
         args.res.type("html").send(renderMfaPage(args.tenant, {
           mode: "setup",
           challenge: setupChallenge,
           params,
           secret,
-          otpauthUri: createTotpUri({
-            issuer: totpIssuer(args.config),
-            tenantId: mfaTenantId,
-            accountName: user.preferred_username,
-            secret
-          }),
+          otpauthUri,
+          qrCodeDataUrl: await createTotpQrCodeDataUrl(otpauthUri),
           mandatory: args.tenant.twoFactorMandatory || challengeRequiresMfa
         }));
         return { complete: false };
@@ -1180,17 +1209,19 @@ function handleMfaLoginStep(args: {
           auth: args.challenge.auth,
           setupSecret: secret
         }, args.sessionSecret);
+        const otpauthUri = createTotpUri({
+          issuer: totpIssuer(args.config),
+          tenantId: mfaTenantId,
+          accountName: user.preferred_username,
+          secret
+        });
         args.res.type("html").status(401).send(renderMfaPage(args.tenant, {
           mode: "setup",
           challenge: retryChallenge,
           params,
           secret,
-          otpauthUri: createTotpUri({
-            issuer: totpIssuer(args.config),
-            tenantId: mfaTenantId,
-            accountName: user.preferred_username,
-            secret
-          }),
+          otpauthUri,
+          qrCodeDataUrl: await createTotpQrCodeDataUrl(otpauthUri),
           mandatory: args.tenant.twoFactorMandatory || challengeRequiresMfa,
           error: "Authenticator code is invalid"
         }));
@@ -1238,6 +1269,12 @@ function handleMfaLoginStep(args: {
 
   if (args.tenant.twoFactorMandatory || mfaRequiredByRequest) {
     const secret = createTotpSecret();
+    const otpauthUri = createTotpUri({
+      issuer: totpIssuer(args.config),
+      tenantId: mfaTenantId,
+      accountName: user.preferred_username,
+      secret
+    });
     args.res.type("html").send(renderMfaPage(args.tenant, {
       mode: "setup",
       challenge: createMfaChallenge({
@@ -1249,12 +1286,8 @@ function handleMfaLoginStep(args: {
       }, args.sessionSecret),
       params,
       secret,
-      otpauthUri: createTotpUri({
-        issuer: totpIssuer(args.config),
-        tenantId: mfaTenantId,
-        accountName: user.preferred_username,
-        secret
-      }),
+      otpauthUri,
+      qrCodeDataUrl: await createTotpQrCodeDataUrl(otpauthUri),
       mandatory: true
     }));
     return { complete: false };
@@ -1805,18 +1838,34 @@ function authenticateClient(
   tenant: MockTenant,
   req: Request,
   rotationStore?: ClientSecretRotationStore
-): MockClient | undefined {
+): ClientAuthenticationResult {
   const body = readObjectBody(req);
   const basic = parseBasicAuth(req);
   const clientId = basic?.clientId ?? readString(body.client_id);
   const clientSecret = basic?.clientSecret ?? readString(body.client_secret);
+  const clientAuthMethod: ClientAuthenticationMethod = basic
+    ? "client_secret_basic"
+    : clientSecret !== undefined
+      ? "client_secret_post"
+      : "none";
+  const clientSecretProvided = clientSecret !== undefined;
+  const failure = (reason: Extract<ClientAuthenticationResult, { ok: false }>["reason"]): ClientAuthenticationResult => ({
+    ok: false,
+    ...(clientId ? { clientId } : {}),
+    clientAuthMethod,
+    clientSecretProvided,
+    reason
+  });
   if (!clientId) {
-    return undefined;
+    return failure("missing_client_id");
   }
 
   const client = findClient(tenant, clientId);
-  if (!client || !client.enabled) {
-    return undefined;
+  if (!client) {
+    return failure("unknown_client");
+  }
+  if (!client.enabled) {
+    return failure("client_disabled");
   }
 
   const configuredSecrets = [
@@ -1835,10 +1884,10 @@ function authenticateClient(
     ? rotationStore.requiresClientSecret(tenant.tenantId, client.clientId)
     : Boolean(client.clientSecrets?.length);
   if ((configuredSecrets.length > 0 || namedSecretConfigured) && !matchesConfiguredSecret) {
-    return undefined;
+    return failure(clientSecretProvided ? "client_secret_invalid" : "client_secret_missing");
   }
 
-  return client;
+  return { ok: true, client };
 }
 
 /**

@@ -1,5 +1,6 @@
 import type { Express, Request, Response } from "express";
 import crypto from "node:crypto";
+import QRCode from "qrcode";
 import type { AppConfig, MockClient, MockTenant, MockUser } from "../config.js";
 import { tenantIssuer } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -131,7 +132,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
   /**
    * Handles authorization requests and either reuses a session or renders login.
    */
-  app.get("/:tenantId/oauth2/v2.0/authorize", (req, res) => {
+  app.get("/:tenantId/oauth2/v2.0/authorize", async (req, res) => {
     const config = context.getConfig();
     const tenant = getTenantOr404(config, req, res);
     if (!tenant) return;
@@ -181,7 +182,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
             return;
           }
           const csrfToken = getOrCreateLoginCsrfToken(req, res, config, tenant, context.sessionSecret);
-          const mfa = handleMfaLoginStep({
+          const mfa = await handleMfaLoginStep({
             tenant,
             user: resolvedSessionUser,
             validation,
@@ -239,7 +240,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
   /**
    * Handles password/user-picker login, MFA steps, optional passkey setup, and code issuance.
    */
-  app.post("/:tenantId/login", (req, res) => {
+  app.post("/:tenantId/login", async (req, res) => {
     const config = context.getConfig();
     const tenant = getTenantOr404(config, req, res);
     if (!tenant) return;
@@ -327,7 +328,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     }
 
     // MFA is evaluated before passkey setup, so mandatory MFA cannot be bypassed by enrollment.
-    const mfa = handleMfaLoginStep({
+    const mfa = await handleMfaLoginStep({
       tenant,
       user: login.user,
       validation,
@@ -969,6 +970,15 @@ function redirectWithCode(
   res.redirect(createCodeRedirectUrl(oidcState, tenantId, client, request, userSub, auth, authTime));
 }
 
+async function createTotpQrCodeDataUrl(otpauthUri: string): Promise<string> {
+  return QRCode.toDataURL(otpauthUri, {
+    errorCorrectionLevel: "M",
+    margin: 2,
+    width: 240,
+    color: { dark: "#172033", light: "#ffffff" }
+  });
+}
+
 /**
  * Creates the authorization-code callback URL without writing to the response.
  */
@@ -1008,7 +1018,7 @@ function createCodeRedirectUrl(
 /**
  * Handles optional and mandatory TOTP steps after primary login succeeds.
  */
-function handleMfaLoginStep(args: {
+async function handleMfaLoginStep(args: {
   tenant: MockTenant;
   user: ResolvedUser;
   validation: { client: MockClient; request: ValidatedAuthorizeRequest };
@@ -1020,7 +1030,7 @@ function handleMfaLoginStep(args: {
   config: AppConfig;
   auth: AuthContext;
   csrfToken: string;
-}): { complete: true; auth: AuthContext } | { complete: false } {
+}): Promise<{ complete: true; auth: AuthContext } | { complete: false }> {
   args.res.setHeader("Cache-Control", "no-store");
   const mfaRequiredByRequest = args.validation.request.acr === MFA_ACR && !satisfiesRequestedAcr(args.validation.request, args.auth);
   const mfaEnabled = mfaRequiredByRequest || args.tenant.twoFactorEnabled || args.tenant.twoFactorMandatory;
@@ -1055,17 +1065,19 @@ function handleMfaLoginStep(args: {
           auth: args.challenge.auth,
           setupSecret: secret
         }, args.sessionSecret);
+        const otpauthUri = createTotpUri({
+          issuer: args.config.baseUrl.replace(/\/$/, ""),
+          tenantId: mfaTenantId,
+          accountName: user.preferred_username,
+          secret
+        });
         args.res.type("html").send(renderMfaPage(args.tenant, {
           mode: "setup",
           challenge: setupChallenge,
           params,
           secret,
-          otpauthUri: createTotpUri({
-            issuer: args.config.baseUrl.replace(/\/$/, ""),
-            tenantId: mfaTenantId,
-            accountName: user.preferred_username,
-            secret
-          }),
+          otpauthUri,
+          qrCodeDataUrl: await createTotpQrCodeDataUrl(otpauthUri),
           mandatory: args.tenant.twoFactorMandatory || challengeRequiresMfa
         }));
         return { complete: false };
@@ -1080,17 +1092,19 @@ function handleMfaLoginStep(args: {
           auth: args.challenge.auth,
           setupSecret: secret
         }, args.sessionSecret);
+        const otpauthUri = createTotpUri({
+          issuer: args.config.baseUrl.replace(/\/$/, ""),
+          tenantId: mfaTenantId,
+          accountName: user.preferred_username,
+          secret
+        });
         args.res.type("html").status(401).send(renderMfaPage(args.tenant, {
           mode: "setup",
           challenge: retryChallenge,
           params,
           secret,
-          otpauthUri: createTotpUri({
-            issuer: args.config.baseUrl.replace(/\/$/, ""),
-            tenantId: mfaTenantId,
-            accountName: user.preferred_username,
-            secret
-          }),
+          otpauthUri,
+          qrCodeDataUrl: await createTotpQrCodeDataUrl(otpauthUri),
           mandatory: args.tenant.twoFactorMandatory || challengeRequiresMfa,
           error: "Authenticator code is invalid"
         }));
@@ -1138,6 +1152,12 @@ function handleMfaLoginStep(args: {
 
   if (args.tenant.twoFactorMandatory || mfaRequiredByRequest) {
     const secret = createTotpSecret();
+    const otpauthUri = createTotpUri({
+      issuer: args.config.baseUrl.replace(/\/$/, ""),
+      tenantId: mfaTenantId,
+      accountName: user.preferred_username,
+      secret
+    });
     args.res.type("html").send(renderMfaPage(args.tenant, {
       mode: "setup",
       challenge: createMfaChallenge({
@@ -1149,12 +1169,8 @@ function handleMfaLoginStep(args: {
       }, args.sessionSecret),
       params,
       secret,
-      otpauthUri: createTotpUri({
-        issuer: args.config.baseUrl.replace(/\/$/, ""),
-        tenantId: mfaTenantId,
-        accountName: user.preferred_username,
-        secret
-      }),
+      otpauthUri,
+      qrCodeDataUrl: await createTotpQrCodeDataUrl(otpauthUri),
       mandatory: true
     }));
     return { complete: false };

@@ -14,6 +14,7 @@ export type MfaLoginView =
     params: Record<string, string>;
     secret: string;
     otpauthUri: string;
+    qrCodeDataUrl: string;
     mandatory: boolean;
     error?: string;
   }
@@ -228,6 +229,8 @@ export function renderMfaPage(tenant: MockTenant, view: MfaLoginView): string {
     .secondary:hover { border-color: #2878d8; background: #f7fbff; }
     .error { border: 1px solid #f0b8b8; border-radius: 6px; background: #fff5f5; color: #9b1c1c; padding: 10px 12px; }
     .secret { border: 1px solid #d7dde8; border-radius: 6px; background: #f8fafc; padding: 12px; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #172033; }
+    .qr-code-container { display: grid; place-items: center; border: 1px solid #d7dde8; border-radius: 6px; background: #fff; padding: 12px; }
+    .qr-code { display: block; width: 220px; max-width: 100%; height: auto; image-rendering: pixelated; }
     .hint { color: #526070; font-size: 14px; line-height: 1.5; }
     a { color: #1f66bd; }
   </style>
@@ -266,6 +269,8 @@ function renderMfaBody(view: MfaLoginView, error: string): string {
     return `
       ${error}
       <p class="hint">${view.mandatory ? "Two-factor authentication is required before this login can continue." : "Add this account to your authenticator app, then enter the 6-digit code."}</p>
+      <div class="qr-code-container"><img class="qr-code" src="${escapeHtml(view.qrCodeDataUrl)}" alt="QR code for authenticator setup"></div>
+      <p class="hint">Scan this QR code with your authenticator app. If you cannot scan it, enter this setup key manually:</p>
       <div class="secret">${escapeHtml(view.secret)}</div>
       <p class="hint"><a href="${escapeHtml(view.otpauthUri)}">Open authenticator setup link</a></p>
       <label>

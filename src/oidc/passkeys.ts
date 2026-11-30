@@ -224,7 +224,7 @@ function verifyPasskeyAssertion(input: {
   }
 
   const authData = fromBase64Url(input.authenticatorData);
-  if (!verifyRpIdHash(authData, input.rpId) || !hasUserPresent(authData)) {
+  if (!verifyRpIdHash(authData, input.rpId) || !hasUserPresent(authData) || !hasUserVerified(authData)) {
     return false;
   }
 
@@ -261,6 +261,13 @@ function verifyRpIdHash(authData: Buffer, rpId: string): boolean {
  */
 function hasUserPresent(authData: Buffer): boolean {
   return authData.length >= 37 && (authData[32] & 0x01) === 0x01;
+}
+
+/**
+ * Checks the user-verified flag in authenticator data (required for MFA-equivalent passkey login).
+ */
+function hasUserVerified(authData: Buffer): boolean {
+  return authData.length >= 37 && (authData[32] & 0x04) === 0x04;
 }
 
 /**

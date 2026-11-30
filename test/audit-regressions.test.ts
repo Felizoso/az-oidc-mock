@@ -1,14 +1,16 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { decodeJwt } from "jose";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig, type AppConfig } from "../src/config.js";
 import type { Logger } from "../src/logger.js";
 import { createSigningKeys, type SigningKeys } from "../src/oidc/keys.js";
-import { MfaStore } from "../src/oidc/mfa.js";
+import { createTotpCode, MfaStore } from "../src/oidc/mfa.js";
 import { PasskeyCredentialConflictError, PasskeyStore } from "../src/oidc/passkeys.js";
 import { PasswordStore } from "../src/oidc/passwords.js";
 import { createCodeChallenge } from "../src/oidc/pkce.js";
@@ -77,6 +79,115 @@ function extractInputValue(html: string, name: string): string {
   const match = new RegExp(`name="${name}" value="([^"]+)"`).exec(html);
   if (!match) throw new Error(`Input ${name} not found`);
   return match[1].replaceAll("&quot;", "\"").replaceAll("&amp;", "&");
+}
+
+function extractScriptString(html: string, name: string): string {
+  const match = new RegExp(`const ${name} = "([^"]+)"`).exec(html);
+  if (!match) throw new Error(`Script string ${name} not found`);
+  return match[1];
+}
+
+function extractSecret(html: string): string {
+  const match = /<div class="secret">([^<]+)<\/div>/.exec(html);
+  if (!match) throw new Error("TOTP secret not found");
+  return match[1];
+}
+
+function encodeCborBytes(bytes: Buffer): Buffer {
+  if (bytes.length < 24) return Buffer.concat([Buffer.from([0x40 | bytes.length]), bytes]);
+  if (bytes.length < 256) return Buffer.concat([Buffer.from([0x58, bytes.length]), bytes]);
+  const header = Buffer.alloc(3);
+  header[0] = 0x59;
+  header.writeUInt16BE(bytes.length, 1);
+  return Buffer.concat([header, bytes]);
+}
+
+function encodeCborText(text: string): Buffer {
+  const bytes = Buffer.from(text, "utf8");
+  return Buffer.concat([Buffer.from([0x60 | bytes.length]), bytes]);
+}
+
+function encodeCborInt(value: number): Buffer {
+  if (value >= 0) return Buffer.from([value]);
+  return Buffer.from([0x20 | (-1 - value)]);
+}
+
+function createTestPasskeyCredential(rpId: string, origin: string) {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
+  const x = Buffer.from(jwk.x, "base64url");
+  const y = Buffer.from(jwk.y, "base64url");
+  // COSE EC2 P-256 map: { 1: 2, 3: -7, -1: 1, -2: x, -3: y }
+  const publicKeyCose = Buffer.concat([
+    Buffer.from([0xa5]),
+    encodeCborInt(1), encodeCborInt(2),
+    encodeCborInt(3), encodeCborInt(-7),
+    encodeCborInt(-1), encodeCborInt(1),
+    encodeCborInt(-2), encodeCborBytes(x),
+    encodeCborInt(-3), encodeCborBytes(y)
+  ]);
+  const credentialId = crypto.randomBytes(16);
+  const rpIdHash = crypto.createHash("sha256").update(rpId).digest();
+
+  return {
+    credentialId: credentialId.toString("base64url"),
+    publicKeyCose: publicKeyCose.toString("base64url"),
+    createRegistrationPayload(challenge: string) {
+      const clientDataJSON = Buffer.from(JSON.stringify({
+        type: "webauthn.create",
+        challenge,
+        origin
+      }), "utf8");
+      const credIdLen = Buffer.alloc(2);
+      credIdLen.writeUInt16BE(credentialId.length, 0);
+      const authData = Buffer.concat([
+        rpIdHash,
+        Buffer.from([0x45]), // UP (0x01) | UV (0x04) | AT (0x40)
+        Buffer.alloc(4), // counter = 0
+        Buffer.alloc(16), // AAGUID
+        credIdLen,
+        credentialId,
+        publicKeyCose
+      ]);
+      // CBOR map { "authData": authData }
+      const attestationObject = Buffer.concat([
+        Buffer.from([0xa1]),
+        encodeCborText("authData"),
+        encodeCborBytes(authData)
+      ]);
+      return {
+        id: credentialId.toString("base64url"),
+        rawId: credentialId.toString("base64url"),
+        response: {
+          clientDataJSON: clientDataJSON.toString("base64url"),
+          attestationObject: attestationObject.toString("base64url")
+        }
+      };
+    },
+    createAssertionPayload(challenge: string, flags: number) {
+      const clientDataJSON = Buffer.from(JSON.stringify({
+        type: "webauthn.get",
+        challenge,
+        origin
+      }), "utf8");
+      const authData = Buffer.concat([
+        rpIdHash,
+        Buffer.from([flags]),
+        Buffer.alloc(4)
+      ]);
+      const signed = Buffer.concat([authData, crypto.createHash("sha256").update(clientDataJSON).digest()]);
+      const signature = crypto.sign("sha256", signed, privateKey);
+      return {
+        id: credentialId.toString("base64url"),
+        rawId: credentialId.toString("base64url"),
+        response: {
+          clientDataJSON: clientDataJSON.toString("base64url"),
+          authenticatorData: authData.toString("base64url"),
+          signature: signature.toString("base64url")
+        }
+      };
+    }
+  };
 }
 
 describe("audit security and reliability regressions", () => {
@@ -605,5 +716,210 @@ describe("audit security and reliability regressions", () => {
       .expect(401);
     expect(overwriteAttempt.text).not.toContain("otpauth://");
     expect(overwriteAttempt.text).toContain("Authenticator code is invalid");
+  });
+
+  it("allows UV-verified passkey login to satisfy acr=mfa and twoFactorMandatory, while rejecting UP-only and replayed assertions", async () => {
+    const passkeyStore = new PasskeyStore();
+    const cred = createTestPasskeyCredential("127.0.0.1", "http://127.0.0.1:3000");
+    passkeyStore.add({
+      tenantId: "common",
+      userSub: "user-1",
+      credentialId: cred.credentialId,
+      publicKeyCose: cred.publicKeyCose,
+      counter: 0
+    });
+    const app = createApp({
+      config: baseConfig({ passkeysEnabled: true, twoFactorMandatory: true }),
+      keys,
+      logger: silentLogger,
+      passkeyStore
+    });
+    const agent = request.agent(app);
+
+    const optionsRes = await agent
+      .post("/common/passkeys/authenticate/options")
+      .send({ ...authorizeQuery({ acr_values: "mfa" }), username: "alice@example.test" })
+      .expect(200);
+    expect(optionsRes.body.publicKey.userVerification).toBe("required");
+
+    // UP-only (0x01, UV=0) assertion must be rejected with 401
+    await agent
+      .post("/common/passkeys/authenticate")
+      .send({
+        authentication_token: optionsRes.body.authenticationToken,
+        ...cred.createAssertionPayload(optionsRes.body.publicKey.challenge, 0x01)
+      })
+      .expect(401);
+
+    // UP + UV (0x05) assertion succeeds and issues code with MFA ACR
+    const uvAssertion = cred.createAssertionPayload(optionsRes.body.publicKey.challenge, 0x05);
+    const authRes = await agent
+      .post("/common/passkeys/authenticate")
+      .send({
+        authentication_token: optionsRes.body.authenticationToken,
+        ...uvAssertion
+      })
+      .expect(200);
+
+    // Replaying the same UV assertion must be rejected
+    await agent
+      .post("/common/passkeys/authenticate")
+      .send({
+        authentication_token: optionsRes.body.authenticationToken,
+        ...uvAssertion
+      })
+      .expect(400);
+
+    const code = new URL(authRes.body.redirect).searchParams.get("code")!;
+    const tokens = await request(app)
+      .post("/common/oauth2/v2.0/token")
+      .type("form")
+      .send({
+        grant_type: "authorization_code",
+        client_id: "local-app",
+        client_secret: "local-secret",
+        code,
+        redirect_uri: "http://app.test/callback"
+      })
+      .expect(200);
+
+    const idClaims = decodeJwt(tokens.body.id_token);
+    expect(idClaims.auth_level).toBe("passkey");
+    expect(idClaims.acr).toBe("urn:az-oidc-mock:acr:mfa");
+
+    // Reusing the passkey session cookie on /authorize with acr_values=mfa must succeed without TOTP step-up
+    const sessionAuthorize = await agent
+      .get("/common/oauth2/v2.0/authorize")
+      .query(authorizeQuery({ acr_values: "mfa", state: "state-2" }))
+      .expect(302);
+    expect(new URL(sessionAuthorize.header.location).searchParams.get("code")).toBeTruthy();
+  });
+
+  it("allows an existing user with enrolled MFA to enroll a passkey without MFA blocking it", async () => {
+    const passwordStore = createTempPasswordStore([["common", "user-1", "secret-pass"]]);
+    const mfaStore = new MfaStore();
+    const passkeyStore = new PasskeyStore();
+    const totpSecret = "JBSWY3DPEHPK3PXP";
+    mfaStore.enrollTotp("common", "user-1", totpSecret);
+
+    const app = createApp({
+      config: baseConfig({ twoFactorEnabled: true, passkeysEnabled: true }),
+      keys,
+      logger: silentLogger,
+      passwordStore,
+      mfaStore,
+      passkeyStore
+    });
+    const agent = request.agent(app);
+
+    const loginPage = await agent.get("/common/oauth2/v2.0/authorize").query(authorizeQuery()).expect(200);
+    const csrfToken = extractInputValue(loginPage.text, "csrf_token");
+
+    // Step 1: password login triggers MFA verify
+    const mfaPage = await agent
+      .post("/common/login")
+      .type("form")
+      .send({ ...authorizeQuery(), csrf_token: csrfToken, username: "alice@example.test", password: "secret-pass" })
+      .expect(200);
+    const mfaChallenge = extractInputValue(mfaPage.text, "mfa_challenge");
+
+    // Step 2: verifying TOTP leads to passkey enrollment page
+    const passkeyPage = await agent
+      .post("/common/login")
+      .type("form")
+      .send({
+        ...authorizeQuery(),
+        csrf_token: csrfToken,
+        mfa_challenge: mfaChallenge,
+        mfa_action: "verify",
+        mfa_code: createTotpCode(totpSecret)
+      })
+      .expect(200);
+    expect(passkeyPage.text).toContain("Set Up Passkey");
+    const passkeyChallenge = extractScriptString(passkeyPage.text, "challenge");
+
+    // Step 3: register a real passkey credential
+    const regOpts = await agent
+      .post("/common/passkeys/register/options")
+      .send({ passkey_challenge: passkeyChallenge })
+      .expect(200);
+    const cred = createTestPasskeyCredential("127.0.0.1", "http://127.0.0.1:3000");
+    const regRes = await agent
+      .post("/common/passkeys/register")
+      .send({
+        registration_token: regOpts.body.registrationToken,
+        ...cred.createRegistrationPayload(regOpts.body.publicKey.challenge)
+      })
+      .expect(200);
+
+    expect(new URL(regRes.body.redirect).searchParams.get("code")).toBeTruthy();
+    expect(mfaStore.isEnrolled("common", "user-1")).toBe(true);
+    expect(passkeyStore.isEnrolled("common", "user-1")).toBe(true);
+  });
+
+  it("allows an existing user with an enrolled passkey to enroll TOTP MFA without passkey blocking it", async () => {
+    const passwordStore = createTempPasswordStore([["common", "user-1", "secret-pass"]]);
+    const mfaStore = new MfaStore();
+    const passkeyStore = new PasskeyStore();
+    const cred = createTestPasskeyCredential("127.0.0.1", "http://127.0.0.1:3000");
+    passkeyStore.add({
+      tenantId: "common",
+      userSub: "user-1",
+      credentialId: cred.credentialId,
+      publicKeyCose: cred.publicKeyCose,
+      counter: 0
+    });
+
+    const app = createApp({
+      config: baseConfig({ twoFactorEnabled: true, passkeysEnabled: true }),
+      keys,
+      logger: silentLogger,
+      passwordStore,
+      mfaStore,
+      passkeyStore
+    });
+    const agent = request.agent(app);
+
+    const loginPage = await agent.get("/common/oauth2/v2.0/authorize").query(authorizeQuery()).expect(200);
+    const csrfToken = extractInputValue(loginPage.text, "csrf_token");
+
+    // Step 1: password login offers 2FA choice
+    const choosePage = await agent
+      .post("/common/login")
+      .type("form")
+      .send({ ...authorizeQuery(), csrf_token: csrfToken, username: "alice@example.test", password: "secret-pass" })
+      .expect(200);
+    const chooseChallenge = extractInputValue(choosePage.text, "mfa_challenge");
+
+    // Step 2: start 2FA setup
+    const setupPage = await agent
+      .post("/common/login")
+      .type("form")
+      .send({
+        ...authorizeQuery(),
+        csrf_token: csrfToken,
+        mfa_challenge: chooseChallenge,
+        mfa_action: "setup"
+      })
+      .expect(200);
+    const setupChallenge = extractInputValue(setupPage.text, "mfa_challenge");
+    const secret = extractSecret(setupPage.text);
+
+    // Step 3: complete TOTP enrollment -> login succeeds immediately (passkey already enrolled)
+    const done = await agent
+      .post("/common/login")
+      .type("form")
+      .send({
+        ...authorizeQuery(),
+        csrf_token: csrfToken,
+        mfa_challenge: setupChallenge,
+        mfa_action: "setup",
+        mfa_code: createTotpCode(secret)
+      })
+      .expect(302);
+
+    expect(new URL(done.header.location).searchParams.get("code")).toBeTruthy();
+    expect(mfaStore.isEnrolled("common", "user-1")).toBe(true);
+    expect(passkeyStore.isEnrolled("common", "user-1")).toBe(true);
   });
 });

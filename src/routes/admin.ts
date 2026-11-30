@@ -2,6 +2,7 @@ import type { Express, Request } from "express";
 import crypto from "node:crypto";
 import type { AppConfig, MockClient, MockTenant, MockUser } from "../config.js";
 import { saveConfig } from "../config.js";
+import { satisfiesMfa } from "../oidc/auth-level.js";
 import { constantTimeEqual, getSessionUser, setSessionUser } from "../oidc/session.js";
 import { createCodeChallenge, verifyCodeVerifier } from "../oidc/pkce.js";
 import { listEffectiveUsers, resolveEffectiveUser } from "../oidc/users.js";
@@ -38,7 +39,7 @@ export function registerAdminRoutes(app: Express, context: RouteContext): void {
     }
 
     const sessionUser = getSessionUser(req, config, setup.tenant, context.sessionSecret, context.passkeyStore);
-    if (!sessionUser || (setup.tenant.twoFactorMandatory && sessionUser.authLevel !== "mfa")) {
+    if (!sessionUser || (setup.tenant.twoFactorMandatory && !satisfiesMfa(sessionUser.authLevel))) {
       const transaction = context.state.createPkceTransaction();
       if (!transaction) {
         res.setHeader("Retry-After", "60");
@@ -533,7 +534,7 @@ function getAdminRequestUser(
   }
 
   const sessionUser = getSessionUser(req, config, setup.tenant, sessionSecret, passkeyStore);
-  if (!sessionUser || (setup.tenant.twoFactorMandatory && sessionUser.authLevel !== "mfa")) {
+  if (!sessionUser || (setup.tenant.twoFactorMandatory && !satisfiesMfa(sessionUser.authLevel))) {
     return { ok: false, status: 401, error: "login_required", description: "Sign in with the internal tenant first" };
   }
   if (!isAdminUser(sessionUser.user)) {

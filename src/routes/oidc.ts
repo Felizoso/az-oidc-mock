@@ -4,7 +4,7 @@ import type { AppConfig, MockClient, MockTenant, MockUser } from "../config.js";
 import { tenantIssuer } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { AuthContext } from "../oidc/auth-level.js";
-import { authContext, isAuthLevel } from "../oidc/auth-level.js";
+import { authContext, isAuthLevel, satisfiesMfa } from "../oidc/auth-level.js";
 import type { SigningKeys } from "../oidc/keys.js";
 import { isS256CodeChallenge, verifyCodeVerifier } from "../oidc/pkce.js";
 import { createTotpSecret, createTotpUri, verifyTotpSecret } from "../oidc/mfa.js";
@@ -171,7 +171,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
       if (sessionUser) {
         const sessionAuth = authContext("cookie", sessionUser.authLevel);
         const requiresMfa = !satisfiesRequestedAcr(validation.request, sessionAuth) ||
-          (tenant.twoFactorMandatory && sessionAuth.originalLevel !== "mfa");
+          (tenant.twoFactorMandatory && !satisfiesMfa(sessionAuth.originalLevel));
         if (requiresMfa) {
           if (promptNone) {
             sendAuthorizeError(res, validation.request.redirectUri, validation.request.state, "interaction_required", "MFA is required for this request");
@@ -536,7 +536,7 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
         challenge: webauthnChallenge,
         rpId: passkeyRpId(config),
         allowCredentials: credentials.map((record) => ({ type: "public-key", id: record.credentialId })),
-        userVerification: "preferred",
+        userVerification: "required",
         timeout: 60000
       }
     });
@@ -574,13 +574,6 @@ export function registerOidcRoutes(app: Express, context: RouteContext): void {
     });
     if (!ok) {
       res.status(401).json({ error: "invalid_passkey", error_description: "Passkey assertion is invalid" });
-      return;
-    }
-    if (tenant.twoFactorMandatory || token.request.acr === MFA_ACR) {
-      res.status(403).json({
-        error: "mfa_required",
-        error_description: "MFA is required for this login; sign in with email and password to complete two-factor authentication"
-      });
       return;
     }
     if (!context.state.consumeWebauthnChallenge(token.webauthnChallenge, token.expiresAt)) {
@@ -1055,7 +1048,7 @@ function satisfiesRequestedAcr(request: ValidatedAuthorizeRequest, auth: AuthCon
   if (request.acr !== MFA_ACR) {
     return true;
   }
-  return auth.level === "mfa" || auth.originalLevel === "mfa";
+  return satisfiesMfa(auth.level) || satisfiesMfa(auth.originalLevel);
 }
 
 /**
